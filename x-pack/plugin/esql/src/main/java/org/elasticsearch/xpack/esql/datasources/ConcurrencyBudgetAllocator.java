@@ -15,6 +15,8 @@ import org.elasticsearch.xpack.esql.datasources.spi.AdmissionGate;
 import org.elasticsearch.xpack.esql.datasources.spi.AdmissionTracker;
 import org.elasticsearch.xpack.esql.datasources.spi.QueryAdmission;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
@@ -116,10 +118,7 @@ class ConcurrencyBudgetAllocator implements AdmissionGate {
      * core and rebalancing remaining active queries once its last source handle closes.
      */
     void deregister(Object key, QueryConcurrencyBudget.Core core) {
-        if (key == null) {
-            core.closeAll();
-            return;
-        }
+        assert key != null;
         boolean[] removed = new boolean[1];
         // Lambda stays pure (no closeAll/rebalance/completion side effects inside CHM bin lock).
         activeQueries.computeIfPresent(key, (k, entry) -> {
@@ -134,8 +133,11 @@ class ConcurrencyBudgetAllocator implements AdmissionGate {
             return entry;
         });
         if (removed[0]) {
-            core.closeAll();
-            rebalance();
+            try {
+                core.closeAll();
+            } finally {
+                rebalance();
+            }
             int count = activeQueries.size();
             logger.debug(
                 "Deregistered query budget [{}], active queries [{}], per-query permits [{}]",
@@ -148,9 +150,11 @@ class ConcurrencyBudgetAllocator implements AdmissionGate {
 
     /**
      * Rebalances permits across all active query budgets under {@link #rebalanceLock} (strict lock
-     * order {@code rebalanceLock -> core.lock}).
+     * order {@code rebalanceLock -> core.lock}). Collected grant completions are delivered after
+     * exiting {@link #rebalanceLock} so inline listeners cannot observe or hold the monitor.
      */
     private void rebalance() {
+        List<Runnable> completions = List.of();
         synchronized (rebalanceLock) {
             int count = activeQueries.size();
             if (count == 0) {
@@ -159,10 +163,18 @@ class ConcurrencyBudgetAllocator implements AdmissionGate {
             int perQuery = computePerQuery(count);
             for (QueryEntry entry : activeQueries.values()) {
                 if (entry.core.isClosed() == false) {
-                    entry.core.updateMaxPermits(perQuery);
+                    List<Runnable> coreCompletions = entry.core.updateMaxPermits(perQuery);
+                    if (coreCompletions.isEmpty() == false) {
+                        if (completions.isEmpty()) {
+                            completions = new ArrayList<>(coreCompletions);
+                        } else {
+                            completions.addAll(coreCompletions);
+                        }
+                    }
                 }
             }
         }
+        QueryConcurrencyBudget.Core.runCompletions(completions);
     }
 
     private int computePerQuery(int activeCount) {

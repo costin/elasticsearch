@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.datasources;
 
+import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.logging.LogManager;
@@ -52,7 +53,7 @@ import java.util.function.BooleanSupplier;
  * oldest bound lease. Null leases stay FIFO among themselves and never become favoured, except a
  * null waiter that has sat for {@link #NULL_LEASE_MAX_WAIT_MS} takes the next grant.
  */
-class QueryConcurrencyBudget implements Closeable, RowGroupScheduler {
+class QueryConcurrencyBudget implements Closeable {
 
     private static final Logger logger = LogManager.getLogger(QueryConcurrencyBudget.class);
 
@@ -77,7 +78,7 @@ class QueryConcurrencyBudget implements Closeable, RowGroupScheduler {
     static final QueryConcurrencyBudget UNLIMITED = new QueryConcurrencyBudget(0, QueryAdmission.DEFAULT_ACQUIRE_TIMEOUT_MS, null);
 
     private final Core core;
-    private final AtomicBoolean closed = new AtomicBoolean();
+    private volatile boolean closed; // guarded by core.lock for writes
     @Nullable
     private final Object queryKey;
     private int scopeInFlight; // guarded by core.lock
@@ -178,7 +179,7 @@ class QueryConcurrencyBudget implements Closeable, RowGroupScheduler {
      * increases to avoid thundering herd on shrink.
      */
     void updateMaxPermits(int newMax) {
-        core.updateMaxPermits(newMax);
+        Core.runCompletions(core.updateMaxPermits(newMax));
     }
 
     int inFlight() {
@@ -209,7 +210,7 @@ class QueryConcurrencyBudget implements Closeable, RowGroupScheduler {
     }
 
     boolean isClosed() {
-        return closed.get() || core.isClosed();
+        return closed || core.isClosed();
     }
 
     boolean isEnabled() {
@@ -223,35 +224,25 @@ class QueryConcurrencyBudget implements Closeable, RowGroupScheduler {
      */
     @Override
     public void close() {
-        if (core.maxPermits <= 0) {
+        if (core.maxPermits <= 0 || closed) {
             return;
         }
-        if (closed.compareAndSet(false, true) == false) {
-            return;
-        }
-        core.closeScope(this);
-        if (core.allocator != null && queryKey != null) {
-            core.allocator.deregister(queryKey, core);
-        } else {
-            core.closeAll();
+        boolean[] transitioned = new boolean[1];
+        try {
+            core.closeScope(this, transitioned);
+        } finally {
+            if (transitioned[0]) {
+                if (core.allocator != null && queryKey != null) {
+                    core.allocator.deregister(queryKey, core);
+                } else {
+                    core.closeAll();
+                }
+            }
         }
     }
 
-    // ── RowGroupScheduler ──────────────────────────────────────────────────────
-
-    @Override
-    public boolean tryPinOvershoot(RowGroupIo io) {
+    boolean tryPinOvershoot(RowGroupIo io) {
         return core.tryPinOvershoot(io);
-    }
-
-    @Override
-    public void unpin(RowGroupIo io) {
-        core.unpin(io);
-    }
-
-    @Override
-    public void finish(RowGroupIo io) {
-        core.finish(io);
     }
 
     /** Prefixes {@code suffix} with query id when set. Caps length by dropping the node-id prefix. */
@@ -512,7 +503,6 @@ class QueryConcurrencyBudget implements Closeable, RowGroupScheduler {
             List<Runnable> completions;
             lock.lock();
             try {
-                failCancelledWaitersLocked();
                 grantIfSpare();
                 completions = takePendingCompletions();
             } finally {
@@ -540,7 +530,6 @@ class QueryConcurrencyBudget implements Closeable, RowGroupScheduler {
                 if (countGets && lease != null) {
                     lease.onGetComplete();
                 }
-                failCancelledWaitersLocked();
                 grantIfSpare();
                 completions = takePendingCompletions();
             } finally {
@@ -549,7 +538,7 @@ class QueryConcurrencyBudget implements Closeable, RowGroupScheduler {
             runCompletions(completions);
         }
 
-        void updateMaxPermits(int newMax) {
+        List<Runnable> updateMaxPermits(int newMax) {
             List<Runnable> completions = List.of();
             lock.lock();
             try {
@@ -562,7 +551,7 @@ class QueryConcurrencyBudget implements Closeable, RowGroupScheduler {
             } finally {
                 lock.unlock();
             }
-            runCompletions(completions);
+            return completions;
         }
 
         int inFlight() {
@@ -616,11 +605,16 @@ class QueryConcurrencyBudget implements Closeable, RowGroupScheduler {
             return maxPermits > 0;
         }
 
-        void closeScope(QueryConcurrencyBudget scope) {
+        void closeScope(QueryConcurrencyBudget scope, boolean[] transitioned) {
             List<RowGroupIo> toCancel = new ArrayList<>();
             List<Runnable> completions;
             lock.lock();
             try {
+                if (scope.closed) {
+                    return;
+                }
+                scope.closed = true;
+                transitioned[0] = true;
                 Iterator<Map.Entry<RowGroupIo, QueryConcurrencyBudget>> regIt = registry.entrySet().iterator();
                 while (regIt.hasNext()) {
                     Map.Entry<RowGroupIo, QueryConcurrencyBudget> entry = regIt.next();
@@ -654,9 +648,7 @@ class QueryConcurrencyBudget implements Closeable, RowGroupScheduler {
                 lock.unlock();
             }
             runCompletions(completions);
-            for (RowGroupIo io : toCancel) {
-                io.cancel();
-            }
+            cancelLeases(toCancel);
         }
 
         void closeAll() {
@@ -693,8 +685,20 @@ class QueryConcurrencyBudget implements Closeable, RowGroupScheduler {
                 lock.unlock();
             }
             runCompletions(completions);
+            cancelLeases(toCancel);
+        }
+
+        private static void cancelLeases(List<RowGroupIo> toCancel) {
+            Exception first = null;
             for (RowGroupIo io : toCancel) {
-                io.cancel();
+                try {
+                    io.cancel();
+                } catch (Exception e) {
+                    first = ExceptionsHelper.useOrSuppress(first, e);
+                }
+            }
+            if (first != null) {
+                throw ExceptionsHelper.convertToRuntime(first);
             }
         }
 
@@ -706,7 +710,7 @@ class QueryConcurrencyBudget implements Closeable, RowGroupScheduler {
             lock.lock();
             try {
                 QueryConcurrencyBudget owner = registry.get(io);
-                if (io.isFinished() || closed || (owner != null && owner.isClosed())) {
+                if (io.isFinished() || closed || owner == null || owner.isClosed()) {
                     return false;
                 }
                 if (pinnedLease != null && pinnedLease != io && pinnedLease.isFinished() == false) {
@@ -861,7 +865,7 @@ class QueryConcurrencyBudget implements Closeable, RowGroupScheduler {
             return batch;
         }
 
-        private static void runCompletions(List<Runnable> completions) {
+        static void runCompletions(List<Runnable> completions) {
             InlineCompletionDrain.run(completions);
         }
 

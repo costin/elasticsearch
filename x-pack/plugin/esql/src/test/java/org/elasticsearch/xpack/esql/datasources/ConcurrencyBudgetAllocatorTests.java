@@ -19,9 +19,11 @@ import org.elasticsearch.xpack.esql.datasources.spi.RowGroupIo;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.hamcrest.Matchers.instanceOf;
@@ -357,16 +359,27 @@ public class ConcurrencyBudgetAllocatorTests extends ESTestCase {
         PlainActionFuture<Void> l1 = acquireAsyncFuture(q1Sources[1]);
         assertFalse(l1.isDone());
 
-        // Close cancels remaining async waiters cleanly; release held permits first.
-        q1Sources[0].release();
-        q1Sources[0].release();
-        for (int i = 1; i < k; i++) {
-            q1Sources[i].release();
+        try {
+            // Close before releasing so l0/l1 fail with TimeoutException rather than being granted on release.
+            for (QueryConcurrencyBudget b : q1Sources) {
+                b.close();
+            }
+            q1Sources[0].release();
+            q1Sources[0].release();
+            for (int i = 1; i < k; i++) {
+                q1Sources[i].release();
+            }
+            assertEquals(0, q1Sources[0].inFlight());
+        } finally {
+            for (QueryConcurrencyBudget b : q1Sources) {
+                b.close();
+            }
+            b2.close();
         }
-        for (QueryConcurrencyBudget b : q1Sources) {
-            b.close();
-        }
-        b2.close();
+        assertTrue(l0.isDone());
+        assertThat(expectThrows(ExecutionException.class, l0::get).getCause(), instanceOf(TimeoutException.class));
+        assertTrue(l1.isDone());
+        assertThat(expectThrows(ExecutionException.class, l1::get).getCause(), instanceOf(TimeoutException.class));
         assertEquals(0, allocator.activeQueryCount());
     }
 
@@ -639,6 +652,354 @@ public class ConcurrencyBudgetAllocatorTests extends ESTestCase {
         b1b.release();
         b1b.release();
         b1b.close();
+        assertEquals(0, allocator.activeQueryCount());
+    }
+
+    public void testRebalanceDeliversCompletionsOutsideLockNoStaleShare() throws Exception {
+        ConcurrencyBudgetAllocator allocator = new ConcurrencyBudgetAllocator(24, 200L);
+        QueryConcurrencyBudget a = allocator.register(new TaskId("coord", 1));
+        QueryConcurrencyBudget b = allocator.register(new TaskId("coord", 2));
+        QueryConcurrencyBudget c = allocator.register(new TaskId("coord", 3));
+        QueryConcurrencyBudget d = allocator.register(new TaskId("coord", 4));
+        assertEquals(6, a.maxPermits());
+        assertEquals(6, b.maxPermits());
+
+        for (int i = 0; i < 6; i++) {
+            a.acquire();
+            b.acquire();
+        }
+        AtomicBoolean closedC = new AtomicBoolean();
+        PlainActionFuture<Void> aWaiter = new PlainActionFuture<>();
+        PlainActionFuture<Void> bWaiter = new PlainActionFuture<>();
+        a.acquireAsync(null, false, () -> false, Runnable::run).addListener(org.elasticsearch.action.ActionListener.wrap(v -> {
+            if (closedC.compareAndSet(false, true)) {
+                c.close();
+            }
+            aWaiter.onResponse(v);
+        }, aWaiter::onFailure));
+        b.acquireAsync(null, false, () -> false, Runnable::run).addListener(org.elasticsearch.action.ActionListener.wrap(v -> {
+            if (closedC.compareAndSet(false, true)) {
+                c.close();
+            }
+            bWaiter.onResponse(v);
+        }, bWaiter::onFailure));
+
+        try {
+            d.close();
+            aWaiter.get(5, TimeUnit.SECONDS);
+            bWaiter.get(5, TimeUnit.SECONDS);
+            assertEquals(2, allocator.activeQueryCount());
+            assertEquals(12, a.maxPermits());
+            assertEquals(12, b.maxPermits());
+        } finally {
+            for (int i = 0; i < 7; i++) {
+                a.release();
+                b.release();
+            }
+            c.close();
+            a.close();
+            b.close();
+        }
+        assertEquals(0, allocator.activeQueryCount());
+    }
+
+    public void testRebalanceCallbackDoesNotBlockConcurrentRegister() throws Exception {
+        ConcurrencyBudgetAllocator allocator = new ConcurrencyBudgetAllocator(4, 200L);
+        QueryConcurrencyBudget q1 = allocator.register(new TaskId("coord", 1));
+        QueryConcurrencyBudget q2 = allocator.register(new TaskId("coord", 2));
+        q1.acquire();
+        q1.acquire();
+
+        CountDownLatch inCallback = new CountDownLatch(1);
+        CountDownLatch releaseCallback = new CountDownLatch(1);
+        PlainActionFuture<Void> waiter = new PlainActionFuture<>();
+        q1.acquireAsync(null, false, () -> false, Runnable::run).addListener(org.elasticsearch.action.ActionListener.wrap(v -> {
+            inCallback.countDown();
+            try {
+                releaseCallback.await(10, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            waiter.onResponse(v);
+        }, waiter::onFailure));
+
+        Thread closeThread = new Thread(q2::close, "rebalance-close-thread");
+        AtomicReference<QueryConcurrencyBudget> q3Ref = new AtomicReference<>();
+        AtomicReference<Throwable> regError = new AtomicReference<>();
+        Thread registerThread = new Thread(() -> {
+            try {
+                q3Ref.set(allocator.register(new TaskId("coord", 3)));
+            } catch (Throwable t) {
+                regError.set(t);
+            }
+        }, "concurrent-register-thread");
+
+        closeThread.start();
+        try {
+            assertTrue(inCallback.await(5, TimeUnit.SECONDS));
+            registerThread.start();
+            registerThread.join(2_000);
+            assertFalse("register(q3) must not block while inline rebalance callback runs", registerThread.isAlive());
+            assertNull(regError.get());
+            assertNotNull(q3Ref.get());
+        } finally {
+            releaseCallback.countDown();
+            closeThread.join(5_000);
+            registerThread.join(5_000);
+        }
+
+        waiter.get(5, TimeUnit.SECONDS);
+        assertEquals(2, allocator.activeQueryCount());
+        assertEquals(2, q1.maxPermits());
+        assertEquals(2, q3Ref.get().maxPermits());
+
+        for (int i = 0; i < 3; i++) {
+            q1.release();
+        }
+        q1.close();
+        q3Ref.get().close();
+        assertEquals(0, allocator.activeQueryCount());
+    }
+
+    public void testCloseCannotRaceWithSyncGrant() throws Exception {
+        CountDownLatch syncWaitStarted = new CountDownLatch(1);
+        AdmissionTracker tracker = new AdmissionTracker() {
+            @Override
+            public Wait waitStarted(String gate, String waiter) {
+                if (waiter.endsWith("close-race-sync-waiter")) {
+                    syncWaitStarted.countDown();
+                }
+                return NOOP_WAIT;
+            }
+        };
+        ConcurrencyBudgetAllocator allocator = new ConcurrencyBudgetAllocator(2, 5_000L, tracker);
+        TaskId q1 = new TaskId("coord", 1);
+        QueryConcurrencyBudget b1a = allocator.register(q1);
+        QueryConcurrencyBudget b1b = allocator.register(q1);
+        b1a.acquire();
+        b1b.acquire();
+
+        AtomicReference<Throwable> syncFailure = new AtomicReference<>();
+        Thread syncThread = new Thread(() -> {
+            try {
+                b1a.acquire();
+            } catch (Throwable t) {
+                syncFailure.set(t);
+            }
+        }, "close-race-sync-waiter");
+        syncThread.start();
+        assertTrue(syncWaitStarted.await(5, TimeUnit.SECONDS));
+
+        CountDownLatch closeStarted = new CountDownLatch(1);
+        Thread closeThread = new Thread(() -> {
+            closeStarted.countDown();
+            b1a.close();
+        }, "close-race-close-thread");
+        AtomicBoolean armCancel = new AtomicBoolean();
+        AtomicBoolean triggered = new AtomicBoolean();
+        AtomicBoolean observedClosedWhileLocked = new AtomicBoolean(true);
+
+        PlainActionFuture<Void> asyncWaiter = new PlainActionFuture<>();
+        b1b.acquireAsync(null, false, () -> {
+            if (armCancel.get() && triggered.compareAndSet(false, true)) {
+                closeThread.start();
+                try {
+                    assertTrue(closeStarted.await(5, TimeUnit.SECONDS));
+                    assertBusy(() -> assertEquals(Thread.State.WAITING, closeThread.getState()));
+                } catch (Exception e) {
+                    throw new AssertionError(e);
+                }
+                observedClosedWhileLocked.set(b1a.isClosed());
+            }
+            return false;
+        }, Runnable::run).addListener(asyncWaiter);
+
+        try {
+            armCancel.set(true);
+            b1b.release();
+            closeThread.join(5_000);
+            syncThread.join(5_000);
+            assertFalse(closeThread.isAlive());
+            assertFalse(syncThread.isAlive());
+            assertFalse("scope.closed must not become visible before acquiring core.lock", observedClosedWhileLocked.get());
+        } finally {
+            closeThread.join(5_000);
+            syncThread.join(5_000);
+            if (syncFailure.get() == null) {
+                b1a.release();
+            }
+            b1a.release();
+            if (asyncWaiter.isDone()) {
+                try {
+                    asyncWaiter.get();
+                    b1b.release();
+                } catch (ExecutionException ignored) {}
+            }
+            b1a.close();
+            b1b.close();
+        }
+        assertEquals(0, allocator.activeQueryCount());
+    }
+
+    public void testTryPinOvershootRejectsLeaseRemovedByScopeClose() {
+        ConcurrencyBudgetAllocator allocator = new ConcurrencyBudgetAllocator(4, 200L);
+        TaskId q1 = new TaskId("coord", 1);
+        QueryConcurrencyBudget b1a = allocator.register(q1);
+        QueryConcurrencyBudget b1b = allocator.register(q1);
+
+        RowGroupIo leaseA = new RowGroupIo();
+        RowGroupIo leaseB = new RowGroupIo();
+        b1a.bind(leaseA);
+        b1b.bind(leaseB);
+
+        AtomicBoolean pinnedInWake = new AtomicBoolean(true);
+        leaseA.setWake("pin-check", () -> pinnedInWake.set(leaseA.tryPinOvershoot()));
+
+        b1a.close();
+        assertFalse("removed lease must not pin inside its cancel wake", pinnedInWake.get());
+        assertFalse("removed lease must not pin after close", leaseA.tryPinOvershoot());
+        assertFalse(leaseA.isPinned());
+        assertTrue("sibling live lease must still be able to pin", leaseB.tryPinOvershoot());
+
+        b1b.close();
+        assertEquals(0, allocator.activeQueryCount());
+    }
+
+    public void testThrowingLeaseWakeCancelsRemainingLeasesAndDeregisters() {
+        ConcurrencyBudgetAllocator allocator = new ConcurrencyBudgetAllocator(20, 200L);
+        QueryConcurrencyBudget b1 = allocator.register(new TaskId("coord", 1));
+        QueryConcurrencyBudget b2 = allocator.register(new TaskId("coord", 2));
+        assertEquals(10, b1.maxPermits());
+        assertEquals(10, b2.maxPermits());
+
+        RowGroupIo lease1 = new RowGroupIo();
+        RowGroupIo lease2 = new RowGroupIo();
+        RowGroupIo lease3 = new RowGroupIo();
+        b1.bind(lease1);
+        b1.bind(lease2);
+        b1.bind(lease3);
+
+        AtomicBoolean lease2Woken = new AtomicBoolean();
+        lease1.setWake("boom", () -> { throw new RuntimeException("boom"); });
+        lease2.setWake("ok", () -> lease2Woken.set(true));
+        lease3.setWake("boom3", () -> { throw new RuntimeException("boom3"); });
+
+        RuntimeException ex = expectThrows(RuntimeException.class, b1::close);
+        assertEquals("boom", ex.getMessage());
+        assertEquals(1, ex.getSuppressed().length);
+        assertEquals("boom3", ex.getSuppressed()[0].getMessage());
+        assertTrue(lease1.isCancelled());
+        assertTrue(lease2.isCancelled());
+        assertTrue(lease3.isCancelled());
+        assertTrue(lease2Woken.get());
+        assertEquals(1, allocator.activeQueryCount());
+        assertEquals(20, b2.maxPermits());
+
+        b2.close();
+        assertEquals(0, allocator.activeQueryCount());
+    }
+
+    public void testReleasePathProgressGrantWakesQueuedSiblingWhenScopeDropsToZero() throws Exception {
+        ConcurrencyBudgetAllocator allocator = new ConcurrencyBudgetAllocator(4, 200L);
+        TaskId q1 = new TaskId("coord", 1);
+        TaskId q2 = new TaskId("coord", 2);
+        QueryConcurrencyBudget b1a = allocator.register(q1);
+        QueryConcurrencyBudget b1b = allocator.register(q1);
+        QueryConcurrencyBudget b2 = allocator.register(q2);
+        assertEquals(2, b1a.maxPermits());
+
+        b1a.acquire();
+        b1a.acquire();
+        b1b.acquire();
+        assertEquals(3, b1a.inFlight());
+
+        PlainActionFuture<Void> ticket = acquireAsyncFuture(b1b);
+        assertFalse(ticket.isDone());
+
+        // Dropping b1b from 1 -> 0 while b1a saturates maxPermits must grant b1b's queued ticket
+        // via the release-path progress loop (normal loop cannot grant because inFlight == 2).
+        b1b.release();
+        assertTrue(ticket.isDone());
+        ticket.get(5, TimeUnit.SECONDS);
+        assertEquals(3, b1a.inFlight());
+
+        b1b.release();
+        b1a.release();
+        b1a.release();
+        assertEquals(0, b1a.inFlight());
+
+        b1a.close();
+        b1b.close();
+        b2.close();
+        assertEquals(0, allocator.activeQueryCount());
+    }
+
+    // Stress guard (concurrent register/deregister convergence).
+    public void testConcurrentRegisterAndDeregisterRebalanceConverges() throws Exception {
+        ConcurrencyBudgetAllocator allocator = new ConcurrencyBudgetAllocator(24, 200L);
+        QueryConcurrencyBudget b1 = allocator.register(new TaskId("coord", 1));
+        assertEquals(24, b1.maxPermits());
+
+        CyclicBarrier regBarrier = new CyclicBarrier(2);
+        AtomicReference<QueryConcurrencyBudget> b2Ref = new AtomicReference<>();
+        AtomicReference<QueryConcurrencyBudget> b3Ref = new AtomicReference<>();
+        Thread t2 = new Thread(() -> {
+            try {
+                regBarrier.await(5, TimeUnit.SECONDS);
+                b2Ref.set(allocator.register(new TaskId("coord", 2)));
+            } catch (Exception e) {
+                throw new AssertionError(e);
+            }
+        });
+        Thread t3 = new Thread(() -> {
+            try {
+                regBarrier.await(5, TimeUnit.SECONDS);
+                b3Ref.set(allocator.register(new TaskId("coord", 3)));
+            } catch (Exception e) {
+                throw new AssertionError(e);
+            }
+        });
+        t2.start();
+        t3.start();
+        t2.join(5_000);
+        t3.join(5_000);
+
+        assertEquals(3, allocator.activeQueryCount());
+        assertEquals(8, b1.maxPermits());
+        assertEquals(8, b2Ref.get().maxPermits());
+        assertEquals(8, b3Ref.get().maxPermits());
+
+        CyclicBarrier swapBarrier = new CyclicBarrier(2);
+        AtomicReference<QueryConcurrencyBudget> b4Ref = new AtomicReference<>();
+        Thread t4 = new Thread(() -> {
+            try {
+                swapBarrier.await(5, TimeUnit.SECONDS);
+                b4Ref.set(allocator.register(new TaskId("coord", 4)));
+            } catch (Exception e) {
+                throw new AssertionError(e);
+            }
+        });
+        Thread tClose = new Thread(() -> {
+            try {
+                swapBarrier.await(5, TimeUnit.SECONDS);
+                b2Ref.get().close();
+            } catch (Exception e) {
+                throw new AssertionError(e);
+            }
+        });
+        t4.start();
+        tClose.start();
+        t4.join(5_000);
+        tClose.join(5_000);
+
+        assertEquals(3, allocator.activeQueryCount());
+        assertEquals(8, b1.maxPermits());
+        assertEquals(8, b3Ref.get().maxPermits());
+        assertEquals(8, b4Ref.get().maxPermits());
+
+        b1.close();
+        b3Ref.get().close();
+        b4Ref.get().close();
         assertEquals(0, allocator.activeQueryCount());
     }
 
