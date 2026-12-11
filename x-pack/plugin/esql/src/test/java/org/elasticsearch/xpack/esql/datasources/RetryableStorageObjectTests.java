@@ -2836,7 +2836,7 @@ public class RetryableStorageObjectTests extends ESTestCase {
                 int n = tryAcquireCalls.getAndIncrement();
                 // First resume attempt grants; the execute retry misses once so an outer-loop
                 // restart would be the only way to issue extra GETs.
-                return n != 1;
+                return n != 1 && super.tryAcquire();
             }
         };
         byte[] payload = new byte[80];

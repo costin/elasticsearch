@@ -108,7 +108,7 @@ class ConcurrencyBudgetAllocator implements AdmissionGate {
             queryId
         );
         QueryConcurrencyBudget budget = new QueryConcurrencyBudget(entry.core, syncCore, key);
-        registerHandleAndRebalance(budget, added[0]);
+        updateHandleAndRebalance(budget, true, added[0]);
         if (added[0]) {
             int count = activeQueries.size();
             logger.debug(
@@ -145,7 +145,7 @@ class ConcurrencyBudgetAllocator implements AdmissionGate {
             try {
                 core.closeAll();
             } finally {
-                deregisterHandleAndRebalance(handle, true);
+                updateHandleAndRebalance(handle, false, true);
             }
             int count = activeQueries.size();
             logger.debug(
@@ -155,23 +155,18 @@ class ConcurrencyBudgetAllocator implements AdmissionGate {
                 computePerQuery(count)
             );
         } else {
-            deregisterHandleAndRebalance(handle, false);
+            updateHandleAndRebalance(handle, false, false);
         }
     }
 
-    private void registerHandleAndRebalance(QueryConcurrencyBudget handle, boolean rebalanceAsync) {
+    private void updateHandleAndRebalance(QueryConcurrencyBudget handle, boolean add, boolean rebalanceAsync) {
         List<Runnable> completions;
         synchronized (rebalanceLock) {
-            activeHandles.add(handle);
-            completions = rebalanceLocked(rebalanceAsync);
-        }
-        QueryConcurrencyBudget.Core.runCompletions(completions);
-    }
-
-    private void deregisterHandleAndRebalance(QueryConcurrencyBudget handle, boolean rebalanceAsync) {
-        List<Runnable> completions;
-        synchronized (rebalanceLock) {
-            activeHandles.remove(handle);
+            if (add) {
+                activeHandles.add(handle);
+            } else {
+                activeHandles.remove(handle);
+            }
             completions = rebalanceLocked(rebalanceAsync);
         }
         QueryConcurrencyBudget.Core.runCompletions(completions);

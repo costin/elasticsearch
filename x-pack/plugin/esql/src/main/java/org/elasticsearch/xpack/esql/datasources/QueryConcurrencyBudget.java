@@ -250,19 +250,13 @@ class QueryConcurrencyBudget implements Closeable {
         }
         boolean[] transitioned = new boolean[1];
         try {
-            core.closeScope(this, transitioned);
+            core.closeScope(this, transitioned, syncCore != core ? syncCore : null);
         } finally {
             if (transitioned[0]) {
-                try {
-                    if (syncCore != core) {
-                        syncCore.closeAll();
-                    }
-                } finally {
-                    if (core.allocator != null && queryKey != null) {
-                        core.allocator.deregister(queryKey, core, this);
-                    } else {
-                        core.closeAll();
-                    }
+                if (core.allocator != null && queryKey != null) {
+                    core.allocator.deregister(queryKey, core, this);
+                } else {
+                    core.closeAll();
                 }
             }
         }
@@ -344,6 +338,7 @@ class QueryConcurrencyBudget implements Closeable {
         private long nextStartSeq;
         private RowGroupIo favoured;
         private RowGroupIo pinnedLease;
+        volatile Runnable beforeSyncGrantCommitForTest;
 
         Core(
             int maxPermits,
@@ -406,6 +401,7 @@ class QueryConcurrencyBudget implements Closeable {
             }
             long startNanos = System.nanoTime();
             long deadlineNanos = startNanos + TimeUnit.MILLISECONDS.toNanos(acquireTimeoutMs);
+            List<Runnable> completions = List.of();
             lock.lock();
             try {
                 if (closed || scope.isClosed()) {
@@ -450,6 +446,16 @@ class QueryConcurrencyBudget implements Closeable {
                         }
                         waiter.condition.awaitNanos(waitNanos);
                     }
+                    if (closed || scope.isClosed()) {
+                        completions = releaseLocked(scope, lease, countGets);
+                        tracked.finished();
+                        throw new TimeoutException("Budget was closed while waiting for permit");
+                    }
+                    if (lease != null && lease.isFinished()) {
+                        completions = releaseLocked(scope, lease, countGets);
+                        tracked.finished();
+                        throw new TimeoutException("Row group lease was finished while waiting for permit");
+                    }
                     tracked.granted();
                 } catch (InterruptedException e) {
                     if (waiter.granted == false) {
@@ -457,11 +463,18 @@ class QueryConcurrencyBudget implements Closeable {
                         tracked.finished();
                         throw e;
                     }
+                    if (closed || scope.isClosed() || (lease != null && lease.isFinished())) {
+                        completions = releaseLocked(scope, lease, countGets);
+                        tracked.finished();
+                        Thread.currentThread().interrupt();
+                        throw e;
+                    }
                     tracked.granted();
                     Thread.currentThread().interrupt();
                 }
             } finally {
                 lock.unlock();
+                runCompletions(completions);
             }
             long waitMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
             if (waitMs > WARN_WAIT_THRESHOLD_MS) {
@@ -556,30 +569,34 @@ class QueryConcurrencyBudget implements Closeable {
             List<Runnable> completions;
             lock.lock();
             try {
-                assert inFlight > 0 : "release() called without a matching acquire(), inFlight=" + inFlight;
-                if (this == scope.core) {
-                    assert scope.asyncHeld > 0 : "releaseAsync() called without a matching async acquire(), asyncHeld=" + scope.asyncHeld;
-                    if (scope.asyncHeld > 0) {
-                        scope.asyncHeld--;
-                    }
-                } else {
-                    assert scope.syncHeld > 0 : "release() called without a matching sync acquire(), syncHeld=" + scope.syncHeld;
-                    if (scope.syncHeld > 0) {
-                        scope.syncHeld--;
-                    }
-                }
-                if (inFlight > 0) {
-                    inFlight--;
-                }
-                if (countGets && lease != null) {
-                    lease.onGetComplete();
-                }
-                grantIfSpare();
-                completions = takePendingCompletions();
+                completions = releaseLocked(scope, lease, countGets);
             } finally {
                 lock.unlock();
             }
             runCompletions(completions);
+        }
+
+        private List<Runnable> releaseLocked(QueryConcurrencyBudget scope, RowGroupIo lease, boolean countGets) {
+            assert inFlight > 0 : "release() called without a matching acquire(), inFlight=" + inFlight;
+            if (this == scope.core) {
+                assert scope.asyncHeld > 0 : "releaseAsync() called without a matching async acquire(), asyncHeld=" + scope.asyncHeld;
+                if (scope.asyncHeld > 0) {
+                    scope.asyncHeld--;
+                }
+            } else {
+                assert scope.syncHeld > 0 : "release() called without a matching sync acquire(), syncHeld=" + scope.syncHeld;
+                if (scope.syncHeld > 0) {
+                    scope.syncHeld--;
+                }
+            }
+            if (inFlight > 0) {
+                inFlight--;
+            }
+            if (countGets && lease != null) {
+                lease.onGetComplete();
+            }
+            grantIfSpare();
+            return takePendingCompletions();
         }
 
         List<Runnable> updateMaxPermits(int newMax) {
@@ -649,7 +666,7 @@ class QueryConcurrencyBudget implements Closeable {
             return maxPermits > 0;
         }
 
-        void closeScope(QueryConcurrencyBudget scope, boolean[] transitioned) {
+        void closeScope(QueryConcurrencyBudget scope, boolean[] transitioned, @Nullable Core syncCoreToClose) {
             List<RowGroupIo> toCancel = new ArrayList<>();
             List<Runnable> completions;
             lock.lock();
@@ -680,19 +697,24 @@ class QueryConcurrencyBudget implements Closeable {
                     Waiter waiter = it.next();
                     if (waiter.scope == scope) {
                         it.remove();
-                        if (waiter.async != null) {
-                            waiter.fail(new TimeoutException("Budget was closed while waiting for permit"));
-                        } else {
-                            waiter.condition.signal();
-                        }
+                        failOrWakeWaiterLocked(waiter, new TimeoutException("Budget was closed while waiting for permit"));
                     }
                 }
                 completions = takePendingCompletions();
             } finally {
                 lock.unlock();
             }
-            runCompletions(completions);
-            cancelLeases(toCancel);
+            try {
+                if (syncCoreToClose != null) {
+                    syncCoreToClose.closeAll();
+                }
+            } finally {
+                try {
+                    runCompletions(completions);
+                } finally {
+                    cancelLeases(toCancel);
+                }
+            }
         }
 
         void closeAll() {
@@ -718,11 +740,7 @@ class QueryConcurrencyBudget implements Closeable {
                 while (it.hasNext()) {
                     Waiter waiter = it.next();
                     it.remove();
-                    if (waiter.async != null) {
-                        waiter.fail(new TimeoutException("Budget was closed while waiting for permit"));
-                    } else {
-                        waiter.condition.signal();
-                    }
+                    failOrWakeWaiterLocked(waiter, new TimeoutException("Budget was closed while waiting for permit"));
                 }
                 completions = takePendingCompletions();
             } finally {
@@ -806,49 +824,47 @@ class QueryConcurrencyBudget implements Closeable {
                 }
                 owner = registry.remove(io);
                 io.markFinished();
-                Iterator<Waiter> it = waiters.iterator();
-                while (it.hasNext()) {
-                    Waiter waiter = it.next();
-                    if (waiter.lease == io) {
-                        it.remove();
-                        if (waiter.async != null) {
-                            waiter.fail(cancelled());
-                        } else {
-                            waiter.condition.signal();
-                        }
-                    }
-                }
+                failLeaseWaitersLocked(io);
                 completions = takePendingCompletions();
             } finally {
                 lock.unlock();
             }
-            runCompletions(completions);
+            // Wake sync waiters before running external async completion callbacks.
             if (owner != null && owner.syncCore != this) {
                 owner.syncCore.wakeFinishedLeaseWaiters(io);
             }
+            runCompletions(completions);
         }
 
         void wakeFinishedLeaseWaiters(RowGroupIo io) {
             List<Runnable> completions;
             lock.lock();
             try {
-                Iterator<Waiter> it = waiters.iterator();
-                while (it.hasNext()) {
-                    Waiter waiter = it.next();
-                    if (waiter.lease == io) {
-                        it.remove();
-                        if (waiter.async != null) {
-                            waiter.fail(cancelled());
-                        } else {
-                            waiter.condition.signal();
-                        }
-                    }
-                }
+                failLeaseWaitersLocked(io);
                 completions = takePendingCompletions();
             } finally {
                 lock.unlock();
             }
             runCompletions(completions);
+        }
+
+        private void failLeaseWaitersLocked(RowGroupIo io) {
+            Iterator<Waiter> it = waiters.iterator();
+            while (it.hasNext()) {
+                Waiter waiter = it.next();
+                if (waiter.lease == io) {
+                    it.remove();
+                    failOrWakeWaiterLocked(waiter, cancelled());
+                }
+            }
+        }
+
+        private static void failOrWakeWaiterLocked(Waiter waiter, Exception failure) {
+            if (waiter.async != null) {
+                waiter.fail(failure);
+            } else {
+                waiter.condition.signal();
+            }
         }
 
         private String budgetWaiterLabel(RowGroupIo lease) {
@@ -869,7 +885,21 @@ class QueryConcurrencyBudget implements Closeable {
         }
 
         private void grant(Waiter waiter) {
+            if (waiter.async == null) {
+                Runnable hook = beforeSyncGrantCommitForTest;
+                if (hook != null) {
+                    hook.run();
+                }
+            }
             waiters.remove(waiter);
+            if (closed || waiter.scope.isClosed()) {
+                failOrWakeWaiterLocked(waiter, new TimeoutException("Budget was closed while waiting for permit"));
+                return;
+            }
+            if (waiter.lease != null && waiter.lease.isFinished()) {
+                failOrWakeWaiterLocked(waiter, cancelled());
+                return;
+            }
             takePermit(waiter.scope, waiter.lease, waiter.countGets);
             waiter.granted = true;
             if (waiter.async != null) {
@@ -896,17 +926,18 @@ class QueryConcurrencyBudget implements Closeable {
                 Waiter waiter = it.next();
                 if (waiter.scope.isClosed()) {
                     it.remove();
-                    if (waiter.async != null) {
-                        waiter.fail(new TimeoutException("Budget was closed while waiting for permit"));
-                    } else {
-                        waiter.condition.signal();
-                    }
+                    failOrWakeWaiterLocked(waiter, new TimeoutException("Budget was closed while waiting for permit"));
+                    continue;
+                }
+                if (waiter.lease != null && waiter.lease.isFinished()) {
+                    it.remove();
+                    failOrWakeWaiterLocked(waiter, cancelled());
                     continue;
                 }
                 if (waiter.async == null) {
                     continue;
                 }
-                if (waiter.cancel.getAsBoolean() || (waiter.lease != null && waiter.lease.isCancelled())) {
+                if (waiter.cancel.getAsBoolean() || waiter.lease != null && waiter.lease.isCancelled()) {
                     it.remove();
                     waiter.fail(cancelled());
                 }

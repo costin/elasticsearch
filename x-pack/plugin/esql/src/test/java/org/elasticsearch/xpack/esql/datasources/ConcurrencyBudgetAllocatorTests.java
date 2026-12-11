@@ -44,6 +44,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.instanceOf;
 
 public class ConcurrencyBudgetAllocatorTests extends ESTestCase {
@@ -890,58 +891,9 @@ public class ConcurrencyBudgetAllocatorTests extends ESTestCase {
         budgetA.bind(leaseA);
         budgetB.bind(leaseB);
 
-        byte[] payload = "abcd".getBytes(StandardCharsets.UTF_8);
-        StorageObject raw = new ByteArrayStorageObject(StoragePath.of("s3://bucket/part.parquet"), payload, 0, payload.length);
-        AtomicBoolean gate = new AtomicBoolean(true);
         CountDownLatch heldStarted = new CountDownLatch(4);
         CountDownLatch releaseHeld = new CountDownLatch(1);
-        StorageObject gatedDelegate = new AbstractTestStorageObject() {
-            @Override
-            public InputStream newStream() throws IOException {
-                return raw.newStream();
-            }
-
-            @Override
-            public InputStream newStream(long position, long length) throws IOException {
-                return raw.newStream(position, length);
-            }
-
-            @Override
-            public long length() throws IOException {
-                return raw.length();
-            }
-
-            @Override
-            public Instant lastModified() throws IOException {
-                return raw.lastModified();
-            }
-
-            @Override
-            public boolean exists() throws IOException {
-                return raw.exists();
-            }
-
-            @Override
-            public StoragePath path() {
-                return raw.path();
-            }
-
-            @Override
-            public int readBytes(long position, ByteBuffer target) throws IOException {
-                if (gate.get()) {
-                    heldStarted.countDown();
-                    try {
-                        if (releaseHeld.await(10, TimeUnit.SECONDS) == false) {
-                            throw new IOException("timed out waiting to release held GET");
-                        }
-                    } catch (InterruptedException e) {
-                        Thread.currentThread().interrupt();
-                        throw new IOException(e);
-                    }
-                }
-                return raw.readBytes(position, target);
-            }
-        };
+        GatedStorageObject gatedDelegate = new GatedStorageObject(true, heldStarted, releaseHeld);
 
         StorageObject objA = new QueryBudgetedStorageObject(new ConcurrencyLimitedStorageObject(gatedDelegate, limiter), budgetA);
         StorageObject objB = new QueryBudgetedStorageObject(new ConcurrencyLimitedStorageObject(gatedDelegate, limiter), budgetB);
@@ -954,8 +906,7 @@ public class ConcurrencyBudgetAllocatorTests extends ESTestCase {
                 RowGroupIo lease = isA ? leaseA : leaseB;
                 StorageObject obj = isA ? objA : objB;
                 try (StorageIoAffinity.Scope ignored = StorageIoAffinity.open(lease, true)) {
-                    int n = obj.readBytes(0, ByteBuffer.allocate(4));
-                    assertEquals(4, n);
+                    assertEquals(4, obj.readBytes(0, ByteBuffer.allocate(4)));
                 } catch (Throwable err) {
                     holderFailure.compareAndSet(null, err);
                 }
@@ -979,7 +930,7 @@ public class ConcurrencyBudgetAllocatorTests extends ESTestCase {
             assertEquals(4, nodeInFlight);
             assertEquals(5, idleNodeSlots);
 
-            gate.set(false);
+            gatedDelegate.gateReads.set(false);
             try (StorageIoAffinity.Scope ignored = StorageIoAffinity.open(leaseB, true)) {
                 bytesRead = objB.readBytes(0, ByteBuffer.allocate(4));
             } catch (EsRejectedExecutionException e) {
@@ -1017,20 +968,31 @@ public class ConcurrencyBudgetAllocatorTests extends ESTestCase {
     }
 
     /**
-     * Option 1 limiter starvation reproducer: Q1 (Parquet async P) shares totalSlots=12 with Q2
-     * (sync CSV streams X, Y, Z). With 5 async GETs and 7 sync streams saturating the node limiter
-     * and P continuously queueing an async GET in limiter.asyncWaiters, a new sync stream open on
-     * Z waits on limiter.acquire() while P's async GETs complete every 20ms. Without aged-sync-waiter
-     * priority in ConcurrencyLimiter, Z starves past timeoutMs=150ms and throws
-     * ExternalUnavailableException.
+     * Regression for the 12-slot mixed-query starvation scenario: P holds 5 async GETs
+     * (within P's 6-slot async share) while Q2's streams X, Y, Z hold 7 sync slots. A 6th
+     * async GET on P queues in ConcurrencyLimiter alongside Z's 2nd stream. While Z is
+     * unaged, P's queued async ticket gets released permits; once Z ages past half of
+     * acquireTimeoutMs, barging is blocked and the next async completion grants Z directly
+     * even as P continuously refills asyncWaiters.
      */
     public void testAsyncShareDoesNotStarveSyncStreamOnLimiter() throws Exception {
         int totalSlots = 12;
-        long timeoutMs = 150L;
+        long timeoutMs = 30_000L;
+        CountDownLatch syncWaitStarted = new CountDownLatch(1);
+        AdmissionTracker syncWaitTracker = new AdmissionTracker() {
+            @Override
+            public Wait waitStarted(String gate, String waiter) {
+                if ("sync-stream-z-opener".equals(waiter)) {
+                    syncWaitStarted.countDown();
+                }
+                return AdmissionTracker.NOOP_WAIT;
+            }
+        };
         ConcurrencyLimiter limiter = new ConcurrencyLimiter(
             "s3",
             new ExternalSourceSettings.BlobStoreConcurrency(totalSlots, false),
-            timeoutMs
+            timeoutMs,
+            syncWaitTracker
         );
         ConcurrencyBudgetAllocator allocator = new ConcurrencyBudgetAllocator(totalSlots, timeoutMs);
 
@@ -1044,66 +1006,16 @@ public class ConcurrencyBudgetAllocatorTests extends ESTestCase {
         assertEquals(6, budgetP.maxPermits());
         assertEquals(3, budgetZ.syncMaxPermits());
 
-        byte[] payload = "abcd".getBytes(StandardCharsets.UTF_8);
-        StorageObject raw = new ByteArrayStorageObject(StoragePath.of("s3://bucket/part.parquet"), payload, 0, payload.length);
-        Queue<ActionListener<DirectReadBuffer>> heldAsyncReads = new ConcurrentLinkedQueue<>();
         CountDownLatch initialAsyncStarted = new CountDownLatch(5);
-        AtomicBoolean keepHeld = new AtomicBoolean(true);
-        StorageObject asyncDelegate = new AbstractTestStorageObject() {
-            @Override
-            public InputStream newStream() throws IOException {
-                return raw.newStream();
-            }
+        GatedStorageObject gatedP = new GatedStorageObject(true, initialAsyncStarted, new CountDownLatch(1));
+        StorageObject raw = new ByteArrayStorageObject(
+            StoragePath.of("s3://bucket/part.parquet"),
+            gatedP.payload,
+            0,
+            gatedP.payload.length
+        );
 
-            @Override
-            public InputStream newStream(long position, long length) throws IOException {
-                return raw.newStream(position, length);
-            }
-
-            @Override
-            public long length() throws IOException {
-                return raw.length();
-            }
-
-            @Override
-            public Instant lastModified() throws IOException {
-                return raw.lastModified();
-            }
-
-            @Override
-            public boolean exists() throws IOException {
-                return raw.exists();
-            }
-
-            @Override
-            public StoragePath path() {
-                return raw.path();
-            }
-
-            @Override
-            public boolean supportsNativeAsync() {
-                return true;
-            }
-
-            @Override
-            public Releasable startReadBytesAsync(
-                long position,
-                long length,
-                DirectBufferFactory factory,
-                Executor executor,
-                ActionListener<DirectReadBuffer> listener
-            ) {
-                if (keepHeld.get()) {
-                    heldAsyncReads.add(listener);
-                    initialAsyncStarted.countDown();
-                    return () -> {};
-                }
-                listener.onResponse(new DirectReadBuffer(ByteBuffer.wrap(payload.clone()), () -> {}));
-                return () -> {};
-            }
-        };
-
-        StorageObject objP = new QueryBudgetedStorageObject(new ConcurrencyLimitedStorageObject(asyncDelegate, limiter), budgetP);
+        StorageObject objP = new QueryBudgetedStorageObject(new ConcurrencyLimitedStorageObject(gatedP, limiter), budgetP);
         StorageObject objX = new QueryBudgetedStorageObject(new ConcurrencyLimitedStorageObject(raw, limiter), budgetX);
         StorageObject objY = new QueryBudgetedStorageObject(new ConcurrencyLimitedStorageObject(raw, limiter), budgetY);
         StorageObject objZ = new QueryBudgetedStorageObject(new ConcurrencyLimitedStorageObject(raw, limiter), budgetZ);
@@ -1143,11 +1055,9 @@ public class ConcurrencyBudgetAllocatorTests extends ESTestCase {
             refill[0].run();
             assertEquals(1, limiter.asyncWaiterCount());
 
-            CountDownLatch zStarted = new CountDownLatch(1);
             AtomicReference<InputStream> zStream = new AtomicReference<>();
             AtomicReference<Throwable> zError = new AtomicReference<>();
             syncOpener = new Thread(() -> {
-                zStarted.countDown();
                 try {
                     zStream.set(objZ.newStream());
                 } catch (Throwable t) {
@@ -1155,21 +1065,25 @@ public class ConcurrencyBudgetAllocatorTests extends ESTestCase {
                 }
             }, "sync-stream-z-opener");
             syncOpener.start();
-            assertTrue(zStarted.await(5, TimeUnit.SECONDS));
-            // Give syncOpener a moment to enter semaphore.tryAcquire before pumping async completions.
-            Thread.sleep(25);
+            assertTrue(syncWaitStarted.await(5, TimeUnit.SECONDS));
+            assertEquals(1, limiter.syncWaiterCount());
+            Thread zThread = syncOpener;
+            assertBusy(() -> assertEquals(Thread.State.TIMED_WAITING, zThread.getState()));
 
-            // Complete one held async GET every 20ms while syncOpener is waiting (exceeds timeoutMs=150ms).
-            long deadlineNs = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
-            while (syncOpener.isAlive() && System.nanoTime() < deadlineNs) {
-                ActionListener<DirectReadBuffer> listener = heldAsyncReads.poll();
-                if (listener != null) {
-                    listener.onResponse(new DirectReadBuffer(ByteBuffer.wrap(payload.clone()), () -> {}));
-                }
-                Thread.sleep(20);
-            }
+            // Unaged sync yields to P's queued async ticket; Z stays parked.
+            gatedP.completeOneHeldAsync();
+            assertEquals(1, limiter.syncWaiterCount());
+            assertEquals(1, limiter.asyncWaiterCount());
+            assertNull(zStream.get());
+
+            // Once Z ages past half of acquireTimeoutMs, barging is blocked and the next
+            // completion grants Z even while P continuously refills limiter.asyncWaiters.
+            limiter.ageSyncWaiters(20_000L);
+            assertFalse(limiter.tryAcquire());
+            gatedP.completeOneHeldAsync();
+
             syncOpener.join(5_000);
-            assertFalse("sync opener should finish within timeout", syncOpener.isAlive());
+            assertFalse("sync opener should finish once aged", syncOpener.isAlive());
             if (zStream.get() != null) {
                 openStreams.add(zStream.get());
             }
@@ -1178,17 +1092,15 @@ public class ConcurrencyBudgetAllocatorTests extends ESTestCase {
             assertEquals(0, asyncFailures.get());
         } finally {
             keepRefilling.set(false);
-            keepHeld.set(false);
+            gatedP.holdAsync.set(false);
             if (syncOpener != null) {
+                syncOpener.interrupt();
                 syncOpener.join(5_000);
             }
             for (InputStream stream : openStreams) {
                 stream.close();
             }
-            ActionListener<DirectReadBuffer> listener;
-            while ((listener = heldAsyncReads.poll()) != null) {
-                listener.onResponse(new DirectReadBuffer(ByteBuffer.wrap(payload.clone()), () -> {}));
-            }
+            gatedP.completeAllHeldAsync();
             budgetP.close();
             budgetX.close();
             budgetY.close();
@@ -1196,11 +1108,59 @@ public class ConcurrencyBudgetAllocatorTests extends ESTestCase {
         }
         assertEquals(0, allocator.activeQueryCount());
         assertEquals(0, allocator.holders());
+        assertEquals(0, limiter.holders());
+        assertEquals(totalSlots, limiter.availablePermits());
+    }
+
+    public void testColdSiblingAsyncQueuesWithoutProgressGrant() throws Exception {
+        ConcurrencyBudgetAllocator allocator = new ConcurrencyBudgetAllocator(4, 200L);
+        TaskId q1 = new TaskId("coord", 1);
+        TaskId q2 = new TaskId("coord", 2);
+        QueryConcurrencyBudget b1a = allocator.register(q1);
+        QueryConcurrencyBudget b1b = allocator.register(q1);
+        QueryConcurrencyBudget b2 = allocator.register(q2);
+
+        assertEquals(2, b1a.maxPermits());
+        assertEquals(2, b2.maxPermits());
+
+        // Saturate Q1's async share (2 permits) via b1a; cold sibling b1b must still queue (no progress grant).
+        acquireAsyncNow(b1a);
+        acquireAsyncNow(b1a);
+        PlainActionFuture<Void> sibling1 = acquireAsyncFuture(b1b);
+        PlainActionFuture<Void> sibling2 = acquireAsyncFuture(b1b);
+        assertFalse("cold sibling must queue at exact async cap", sibling1.isDone());
+        assertFalse(sibling2.isDone());
+
+        // Q2 retains independent async capacity.
+        acquireAsyncNow(b2);
+
+        b1a.releaseAsync();
+        assertTrue(sibling1.isDone());
+        sibling1.get(5, TimeUnit.SECONDS);
+        assertFalse("exactly one sibling ticket must be granted per release", sibling2.isDone());
+
+        b1a.releaseAsync();
+        assertTrue(sibling2.isDone());
+        sibling2.get(5, TimeUnit.SECONDS);
+
+        b1b.releaseAsync();
+        b1b.releaseAsync();
+        b2.releaseAsync();
+        b1a.close();
+        b1b.close();
+        b2.close();
+        assertEquals(0, allocator.activeQueryCount());
+        assertEquals(0, allocator.holders());
     }
 
     public void testSyncStreamsUseIndependentPerSourceBudgetThroughStorageObject() throws Exception {
         int totalSlots = 12;
         long timeoutMs = 100L;
+        ConcurrencyLimiter limiter = new ConcurrencyLimiter(
+            "s3",
+            new ExternalSourceSettings.BlobStoreConcurrency(totalSlots, false),
+            timeoutMs
+        );
         ConcurrencyBudgetAllocator allocator = new ConcurrencyBudgetAllocator(totalSlots, timeoutMs);
         TaskId q1 = new TaskId("coord", 1);
         TaskId q2 = new TaskId("coord", 2);
@@ -1212,64 +1172,13 @@ public class ConcurrencyBudgetAllocatorTests extends ESTestCase {
         assertEquals(6, budgetP.maxPermits());
         assertEquals(4, budgetS.syncMaxPermits());
 
-        byte[] payload = "abcd".getBytes(StandardCharsets.UTF_8);
-        StorageObject raw = new ByteArrayStorageObject(StoragePath.of("s3://bucket/part.parquet"), payload, 0, payload.length);
-        Queue<ActionListener<DirectReadBuffer>> heldAsync = new ConcurrentLinkedQueue<>();
-        StorageObject asyncDelegate = new AbstractTestStorageObject() {
-            @Override
-            public InputStream newStream() throws IOException {
-                return raw.newStream();
-            }
-
-            @Override
-            public InputStream newStream(long position, long length) throws IOException {
-                return raw.newStream(position, length);
-            }
-
-            @Override
-            public long length() throws IOException {
-                return raw.length();
-            }
-
-            @Override
-            public Instant lastModified() throws IOException {
-                return raw.lastModified();
-            }
-
-            @Override
-            public boolean exists() throws IOException {
-                return raw.exists();
-            }
-
-            @Override
-            public StoragePath path() {
-                return raw.path();
-            }
-
-            @Override
-            public boolean supportsNativeAsync() {
-                return true;
-            }
-
-            @Override
-            public Releasable startReadBytesAsync(
-                long position,
-                long length,
-                DirectBufferFactory factory,
-                Executor executor,
-                ActionListener<DirectReadBuffer> listener
-            ) {
-                heldAsync.add(listener);
-                return () -> {};
-            }
-        };
-
-        StorageObject objP = new QueryBudgetedStorageObject(asyncDelegate, budgetP);
-        StorageObject objS = new QueryBudgetedStorageObject(raw, budgetS);
+        GatedStorageObject delegate = new GatedStorageObject(false, null, null);
+        StorageObject objP = new QueryBudgetedStorageObject(new ConcurrencyLimitedStorageObject(delegate, limiter), budgetP);
+        StorageObject objS = new QueryBudgetedStorageObject(new ConcurrencyLimitedStorageObject(delegate, limiter), budgetS);
 
         List<InputStream> streams = new ArrayList<>();
         try {
-            // Saturate Q1's async Core (6 in-flight).
+            // Saturate Q1's async Core (6 held async GETs) AND queue a 7th async ticket on Q1's Core.
             for (int i = 0; i < 6; i++) {
                 objP.startReadBytesAsync(
                     0,
@@ -1279,112 +1188,99 @@ public class ConcurrencyBudgetAllocatorTests extends ESTestCase {
                     ActionListener.noop()
                 );
             }
+            PlainActionFuture<DirectReadBuffer> queuedAsync = new PlainActionFuture<>();
+            objP.startReadBytesAsync(0, 4, len -> new DirectReadBuffer(ByteBuffer.allocate(len), () -> {}), Runnable::run, queuedAsync);
             assertEquals(6, budgetP.inFlight());
-            assertEquals(0, budgetS.syncInFlight());
+            assertEquals(1, budgetP.waiterCount());
+            assertFalse(queuedAsync.isDone());
 
-            // Sibling handle S on Q1 opens sync streams up to syncMaxPermits (4) without blocking on Q1's async Core.
+            // With Q1 async Core saturated and backlogged, sibling S opens 4 sync streams immediately.
             for (int i = 0; i < 4; i++) {
                 streams.add(objS.newStream());
             }
             assertEquals(4, budgetS.syncInFlight());
             assertEquals(6, budgetP.inFlight());
             assertEquals(10, allocator.holders());
+            assertEquals(10, limiter.holders());
 
             // 5th sync stream on S hits S's own syncCore cap.
             expectThrows(EsRejectedExecutionException.class, objS::newStream);
+
+            // With S's syncCore full, completing 1 async GET on P hands off immediately to the 7th async ticket,
+            // which enters the delegate (queue size returns to 6, budgetP waiterCount drops to 0).
+            delegate.completeOneHeldAsync();
+            assertEquals(0, budgetP.waiterCount());
+            assertEquals(6, budgetP.inFlight());
+            assertEquals(6, delegate.heldAsync.size());
+            assertEquals(4, budgetS.syncInFlight());
+            assertEquals(10, allocator.holders());
+
+            // Drain held async GETs so the 7th async read completes with its buffer.
+            delegate.completeAllHeldAsync();
+            try (DirectReadBuffer buf = queuedAsync.get(5, TimeUnit.SECONDS)) {
+                assertEquals(4, buf.buffer().remaining());
+            }
         } finally {
             for (InputStream stream : streams) {
                 stream.close();
             }
-            ActionListener<DirectReadBuffer> listener;
-            while ((listener = heldAsync.poll()) != null) {
-                listener.onResponse(new DirectReadBuffer(ByteBuffer.wrap(payload.clone()), () -> {}));
-            }
+            delegate.completeAllHeldAsync();
             budgetP.close();
             budgetS.close();
             budgetQ2.close();
         }
         assertEquals(0, allocator.activeQueryCount());
         assertEquals(0, allocator.holders());
+        assertEquals(0, limiter.holders());
     }
 
-    public void testSiblingCloseRebalancesSyncPerSourceBudget() {
-        ConcurrencyBudgetAllocator allocator = new ConcurrencyBudgetAllocator(12, 200L);
+    public void testSiblingCloseRebalancesSyncPerSourceBudget() throws Exception {
+        CountDownLatch syncWaitStarted = new CountDownLatch(1);
+        ConcurrencyBudgetAllocator allocator = new ConcurrencyBudgetAllocator(6, 60_000L, trackerOnWait(syncWaitStarted));
         TaskId q1 = new TaskId("coord", 1);
         QueryConcurrencyBudget b1a = allocator.register(q1);
         QueryConcurrencyBudget b1b = allocator.register(q1);
-        QueryConcurrencyBudget b1c = allocator.register(q1);
 
         assertEquals(1, allocator.activeQueryCount());
-        assertEquals(12, b1a.maxPermits());
-        assertEquals(4, b1a.syncMaxPermits());
-        assertEquals(4, b1b.syncMaxPermits());
-        assertEquals(4, b1c.syncMaxPermits());
+        assertEquals(6, b1a.maxPermits());
+        assertEquals(3, b1a.syncMaxPermits());
+        assertEquals(3, b1b.syncMaxPermits());
 
-        b1a.close();
-        assertEquals(1, allocator.activeQueryCount());
-        assertEquals(12, b1b.maxPermits());
-        assertEquals(6, b1b.syncMaxPermits());
-        assertEquals(6, b1c.syncMaxPermits());
-
-        b1b.close();
-        assertEquals(1, allocator.activeQueryCount());
-        assertEquals(12, b1c.maxPermits());
-        assertEquals(12, b1c.syncMaxPermits());
-
-        b1c.close();
-        assertEquals(0, allocator.activeQueryCount());
-    }
-
-    public void testMixedSyncAndAsyncPermitsAreIsolatedPerQuery() throws Exception {
-        ConcurrencyBudgetAllocator allocator = new ConcurrencyBudgetAllocator(10, 200L);
-        QueryConcurrencyBudget b1 = allocator.register(new TaskId("coord", 1));
-        assertEquals(10, b1.maxPermits());
-        assertEquals(10, b1.syncMaxPermits());
-
-        for (int i = 0; i < 4; i++) {
-            b1.acquire();
-        }
         for (int i = 0; i < 3; i++) {
-            acquireAsyncNow(b1);
+            b1a.acquire();
         }
-        assertEquals(3, b1.inFlight());
-        assertEquals(4, b1.syncInFlight());
-        assertEquals(7, allocator.holders());
+        AtomicBoolean fourthAcquired = new AtomicBoolean();
+        AtomicReference<Throwable> fourthFailure = new AtomicReference<>();
+        Thread syncWaiter = parkSyncWaiter(b1a, null, false, syncWaitStarted, () -> fourthAcquired.set(true), fourthFailure);
+        try {
+            assertFalse(fourthAcquired.get());
 
-        b1.releaseAsync();
-        assertEquals(2, b1.inFlight());
-        assertEquals(4, b1.syncInFlight());
-        assertEquals(6, allocator.holders());
-
-        b1.release();
-        b1.release();
-        assertEquals(2, b1.inFlight());
-        assertEquals(2, b1.syncInFlight());
-        assertEquals(4, allocator.holders());
-
-        b1.releaseAsync();
-        b1.releaseAsync();
-        b1.release();
-        b1.release();
-        assertEquals(0, b1.inFlight());
-        assertEquals(0, b1.syncInFlight());
-        assertEquals(0, allocator.holders());
-
-        b1.close();
+            // Closing sibling b1b rebalances b1a.syncMaxPermits 3 -> 6 and wakes the parked 4th acquire immediately.
+            b1b.close();
+            syncWaiter.join(5_000);
+            assertFalse("rebalanced sibling must wake parked 4th acquire promptly", syncWaiter.isAlive());
+            assertNull(fourthFailure.get());
+            assertTrue(fourthAcquired.get());
+            assertEquals(6, b1a.syncMaxPermits());
+            assertEquals(4, b1a.syncInFlight());
+        } finally {
+            if (syncWaiter.isAlive()) {
+                syncWaiter.interrupt();
+                syncWaiter.join(5_000);
+            }
+            int held = fourthAcquired.get() ? 4 : 3;
+            for (int i = 0; i < held; i++) {
+                b1a.release();
+            }
+            b1b.close();
+            b1a.close();
+        }
         assertEquals(0, allocator.activeQueryCount());
     }
 
     public void testFinishWakesSyncCoreWaiterOnRegisteredHandle() throws Exception {
         CountDownLatch syncWaitStarted = new CountDownLatch(1);
-        AdmissionTracker tracker = new AdmissionTracker() {
-            @Override
-            public Wait waitStarted(String gate, String waiter) {
-                syncWaitStarted.countDown();
-                return NOOP_WAIT;
-            }
-        };
-        ConcurrencyBudgetAllocator allocator = new ConcurrencyBudgetAllocator(2, 60_000L, tracker);
+        ConcurrencyBudgetAllocator allocator = new ConcurrencyBudgetAllocator(2, 60_000L, trackerOnWait(syncWaitStarted));
         QueryConcurrencyBudget b1 = allocator.register(new TaskId("coord", 1));
         RowGroupIo lease = new RowGroupIo();
         b1.bind(lease);
@@ -1393,24 +1289,18 @@ public class ConcurrencyBudgetAllocatorTests extends ESTestCase {
         b1.acquire(lease, true);
 
         AtomicReference<Throwable> syncFailure = new AtomicReference<>();
-        Thread syncWaiter = new Thread(() -> {
-            try {
-                b1.acquire(lease, true);
-            } catch (Throwable t) {
-                syncFailure.set(t);
-            }
-        }, "finish-sync-waiter");
-        syncWaiter.start();
+        Thread syncWaiter = parkSyncWaiter(b1, lease, true, syncWaitStarted, () -> {}, syncFailure);
         try {
-            assertTrue(syncWaitStarted.await(5, TimeUnit.SECONDS));
-
             lease.finish();
             assertTrue(lease.isFinished());
             syncWaiter.join(5_000);
             assertFalse("finish() must wake syncCore waiter promptly without waiting 60s", syncWaiter.isAlive());
             assertThat(syncFailure.get(), instanceOf(TimeoutException.class));
         } finally {
-            syncWaiter.join(5_000);
+            if (syncWaiter.isAlive()) {
+                syncWaiter.interrupt();
+                syncWaiter.join(5_000);
+            }
             b1.release(lease, true);
             b1.release(lease, true);
             b1.close();
@@ -1420,16 +1310,7 @@ public class ConcurrencyBudgetAllocatorTests extends ESTestCase {
 
     public void testCloseWakesParkedSyncWaiterOnRegisteredHandle() throws Exception {
         CountDownLatch syncWaitStarted = new CountDownLatch(1);
-        AdmissionTracker tracker = new AdmissionTracker() {
-            @Override
-            public Wait waitStarted(String gate, String waiter) {
-                if (waiter.endsWith("close-sync-waiter")) {
-                    syncWaitStarted.countDown();
-                }
-                return NOOP_WAIT;
-            }
-        };
-        ConcurrencyBudgetAllocator allocator = new ConcurrencyBudgetAllocator(2, 60_000L, tracker);
+        ConcurrencyBudgetAllocator allocator = new ConcurrencyBudgetAllocator(2, 60_000L, trackerOnWait(syncWaitStarted));
         TaskId q1 = new TaskId("coord", 1);
         QueryConcurrencyBudget b1a = allocator.register(q1);
         QueryConcurrencyBudget b1b = allocator.register(q1);
@@ -1438,28 +1319,204 @@ public class ConcurrencyBudgetAllocatorTests extends ESTestCase {
         b1a.acquire();
 
         AtomicReference<Throwable> syncFailure = new AtomicReference<>();
-        Thread syncWaiter = new Thread(() -> {
-            try {
-                b1a.acquire();
-            } catch (Throwable t) {
-                syncFailure.set(t);
+        Thread syncWaiter = parkSyncWaiter(b1a, null, false, syncWaitStarted, () -> {}, syncFailure);
+        try {
+            // Closing b1a leaves sibling b1b open (refCount 2 -> 1) so shared core is NOT closed,
+            // yet b1a's syncCore must still close and wake b1a's parked sync waiter promptly.
+            b1a.close();
+            syncWaiter.join(5_000);
+            assertFalse("close() must wake syncCore waiter promptly without waiting 60s", syncWaiter.isAlive());
+            assertThat(syncFailure.get(), instanceOf(TimeoutException.class));
+            assertFalse(b1b.isClosed());
+        } finally {
+            if (syncWaiter.isAlive()) {
+                syncWaiter.interrupt();
+                syncWaiter.join(5_000);
             }
-        }, "close-sync-waiter");
-        syncWaiter.start();
-        assertTrue(syncWaitStarted.await(5, TimeUnit.SECONDS));
-
-        // Closing b1a leaves sibling b1b open (refCount 2 -> 1) so shared core is NOT closed,
-        // yet b1a's syncCore must still close and wake b1a's parked sync waiter promptly.
-        b1a.close();
-        syncWaiter.join(5_000);
-        assertFalse("close() must wake syncCore waiter promptly without waiting 60s", syncWaiter.isAlive());
-        assertThat(syncFailure.get(), instanceOf(TimeoutException.class));
-        assertFalse(b1b.isClosed());
-
-        b1a.release();
-        b1a.release();
-        b1b.close();
+            b1a.release();
+            b1a.release();
+            b1a.close();
+            b1b.close();
+        }
         assertEquals(0, allocator.activeQueryCount());
+    }
+
+    public void testSyncGrantRejectsClosedHandleUnderSelectionRace() throws Exception {
+        assertSyncGrantRejectsTerminalTransitionUnderSelectionRace(true);
+    }
+
+    public void testSyncGrantRejectsFinishedLeaseUnderSelectionRace() throws Exception {
+        assertSyncGrantRejectsTerminalTransitionUnderSelectionRace(false);
+    }
+
+    private void assertSyncGrantRejectsTerminalTransitionUnderSelectionRace(boolean closeScope) throws Exception {
+        CountDownLatch syncWaitStarted = new CountDownLatch(1);
+        ConcurrencyBudgetAllocator allocator = new ConcurrencyBudgetAllocator(2, 60_000L, trackerOnWait(syncWaitStarted));
+        TaskId q1 = new TaskId("coord", 1);
+        QueryConcurrencyBudget b1a = allocator.register(q1);
+        QueryConcurrencyBudget b1b = allocator.register(q1);
+        RowGroupIo lease = new RowGroupIo();
+        b1a.bind(lease);
+
+        b1a.acquire(lease, true);
+        b1a.acquire(lease, true);
+
+        GatedStorageObject gatedDelegate = new GatedStorageObject(false, null, null);
+        StorageObject budgetedObj = new QueryBudgetedStorageObject(gatedDelegate, b1a);
+        AtomicReference<Throwable> workerFailure = new AtomicReference<>();
+        AtomicInteger bytesRead = new AtomicInteger();
+        Thread syncWaiter = new Thread(() -> {
+            try (StorageIoAffinity.Scope ignored = StorageIoAffinity.open(lease, true)) {
+                bytesRead.set(budgetedObj.readBytes(0, ByteBuffer.allocate(4)));
+            } catch (Throwable t) {
+                workerFailure.set(t);
+            }
+        }, "sync-grant-race-waiter");
+        syncWaiter.start();
+
+        Thread terminator = new Thread(() -> {
+            if (closeScope) {
+                b1a.close();
+            } else {
+                lease.finish();
+            }
+        }, "sync-grant-race-terminator");
+
+        try {
+            assertTrue(syncWaitStarted.await(5, TimeUnit.SECONDS));
+            b1a.syncInFlight();
+            assertBusy(() -> assertEquals(Thread.State.TIMED_WAITING, syncWaiter.getState()));
+
+            b1a.syncCore().beforeSyncGrantCommitForTest = () -> {
+                b1a.syncCore().beforeSyncGrantCommitForTest = null;
+                terminator.start();
+                try {
+                    // Wait for terminator to publish scope.closed / lease.finished under core.lock and
+                    // block trying to acquire syncCore.lock (held by this releaser).
+                    assertBusy(() -> assertEquals(Thread.State.WAITING, terminator.getState()));
+                } catch (Exception e) {
+                    throw new AssertionError(e);
+                }
+            };
+
+            b1a.release(lease, true);
+            terminator.join(5_000);
+            assertFalse("terminator thread should finish", terminator.isAlive());
+            syncWaiter.join(5_000);
+            assertFalse("syncWaiter should exit promptly", syncWaiter.isAlive());
+
+            assertEquals(0, bytesRead.get());
+            assertEquals(0, gatedDelegate.readBytesCalls.get());
+            assertThat(workerFailure.get(), instanceOf(EsRejectedExecutionException.class));
+            assertThat(workerFailure.get().getMessage(), containsString("waiting for permit"));
+
+            b1a.release(lease, true);
+            assertEquals(0, b1a.syncInFlight());
+            assertEquals(0, allocator.holders());
+        } finally {
+            b1a.syncCore().beforeSyncGrantCommitForTest = null;
+            if (syncWaiter.isAlive()) {
+                syncWaiter.interrupt();
+                syncWaiter.join(5_000);
+            }
+            if (terminator.isAlive()) {
+                terminator.interrupt();
+                terminator.join(5_000);
+            }
+            while (b1a.syncInFlight() > 0) {
+                b1a.release(lease, true);
+            }
+            b1a.close();
+            b1b.close();
+        }
+        assertEquals(0, allocator.activeQueryCount());
+    }
+
+    public void testFinishWakesSyncCoreWaiterBeforeSlowAsyncCallback() throws Exception {
+        CountDownLatch syncWaitStarted = new CountDownLatch(1);
+        ConcurrencyBudgetAllocator allocator = new ConcurrencyBudgetAllocator(2, 60_000L, trackerOnWait(syncWaitStarted));
+        QueryConcurrencyBudget b1 = allocator.register(new TaskId("coord", 1));
+        RowGroupIo lease = new RowGroupIo();
+        b1.bind(lease);
+
+        acquireAsyncNow(b1);
+        acquireAsyncNow(b1);
+        CountDownLatch callbackEntered = new CountDownLatch(1);
+        CountDownLatch releaseCallback = new CountDownLatch(1);
+        PlainActionFuture<Void> asyncWaiter = new PlainActionFuture<>();
+        b1.acquireAsync(lease, false, () -> false, Runnable::run).addListener(ActionListener.wrap(v -> asyncWaiter.onResponse(v), e -> {
+            callbackEntered.countDown();
+            try {
+                releaseCallback.await(10, TimeUnit.SECONDS);
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+            }
+            asyncWaiter.onFailure(e);
+        }));
+
+        b1.acquire(lease, true);
+        b1.acquire(lease, true);
+        AtomicReference<Throwable> syncFailure = new AtomicReference<>();
+        Thread syncWaiter = parkSyncWaiter(b1, lease, true, syncWaitStarted, () -> {}, syncFailure);
+
+        Thread finishThread = new Thread(lease::finish, "slow-async-finish");
+        try {
+            finishThread.start();
+            assertTrue(callbackEntered.await(5, TimeUnit.SECONDS));
+
+            // Sync waiter must exit promptly while the external async callback is still blocked.
+            syncWaiter.join(5_000);
+            assertFalse("syncCore wake must not wait behind slow async callback", syncWaiter.isAlive());
+            assertThat(syncFailure.get(), instanceOf(TimeoutException.class));
+        } finally {
+            releaseCallback.countDown();
+            finishThread.join(5_000);
+            if (syncWaiter.isAlive()) {
+                syncWaiter.interrupt();
+                syncWaiter.join(5_000);
+            }
+            b1.releaseAsync();
+            b1.releaseAsync();
+            b1.release(lease, true);
+            b1.release(lease, true);
+            b1.close();
+        }
+        assertThat(expectThrows(ExecutionException.class, asyncWaiter::get).getCause(), instanceOf(Exception.class));
+        assertEquals(0, allocator.activeQueryCount());
+    }
+
+    private static AdmissionTracker trackerOnWait(CountDownLatch syncWaitStarted) {
+        return new AdmissionTracker() {
+            @Override
+            public Wait waitStarted(String gate, String waiter) {
+                syncWaitStarted.countDown();
+                return NOOP_WAIT;
+            }
+        };
+    }
+
+    private static Thread parkSyncWaiter(
+        QueryConcurrencyBudget budget,
+        RowGroupIo lease,
+        boolean countGets,
+        CountDownLatch syncWaitStarted,
+        Runnable onSuccess,
+        AtomicReference<Throwable> failure
+    ) throws Exception {
+        Thread worker = new Thread(() -> {
+            try {
+                budget.acquire(lease, countGets);
+                onSuccess.run();
+            } catch (Throwable t) {
+                failure.set(t);
+            }
+        }, "parked-sync-waiter");
+        worker.start();
+        assertTrue(syncWaitStarted.await(5, TimeUnit.SECONDS));
+        // Acquire and release syncCore.lock to prove worker has entered condition.awaitNanos.
+        budget.syncInFlight();
+        assertBusy(() -> assertEquals(Thread.State.TIMED_WAITING, worker.getState()));
+        return worker;
     }
 
     private static void acquireAsyncNow(QueryConcurrencyBudget budget) throws Exception {
@@ -1470,5 +1527,112 @@ public class ConcurrencyBudgetAllocatorTests extends ESTestCase {
         PlainActionFuture<Void> future = new PlainActionFuture<>();
         budget.acquireAsync(null, false, () -> false, Runnable::run).addListener(future);
         return future;
+    }
+
+    private static final class GatedStorageObject extends AbstractTestStorageObject {
+        private final byte[] payload = "abcd".getBytes(StandardCharsets.UTF_8);
+        private final StorageObject raw = new ByteArrayStorageObject(
+            StoragePath.of("s3://bucket/part.parquet"),
+            payload,
+            0,
+            payload.length
+        );
+        private final AtomicBoolean gateReads;
+        private final AtomicBoolean holdAsync = new AtomicBoolean(true);
+        private final CountDownLatch heldStarted;
+        private final CountDownLatch releaseHeld;
+        private final AtomicInteger readBytesCalls = new AtomicInteger();
+        private final Queue<ActionListener<DirectReadBuffer>> heldAsync = new ConcurrentLinkedQueue<>();
+
+        private GatedStorageObject(boolean gateReads, CountDownLatch heldStarted, CountDownLatch releaseHeld) {
+            this.gateReads = new AtomicBoolean(gateReads);
+            this.heldStarted = heldStarted;
+            this.releaseHeld = releaseHeld;
+        }
+
+        @Override
+        public InputStream newStream() throws IOException {
+            return raw.newStream();
+        }
+
+        @Override
+        public InputStream newStream(long position, long length) throws IOException {
+            return raw.newStream(position, length);
+        }
+
+        @Override
+        public long length() throws IOException {
+            return raw.length();
+        }
+
+        @Override
+        public Instant lastModified() throws IOException {
+            return raw.lastModified();
+        }
+
+        @Override
+        public boolean exists() throws IOException {
+            return raw.exists();
+        }
+
+        @Override
+        public StoragePath path() {
+            return raw.path();
+        }
+
+        @Override
+        public boolean supportsNativeAsync() {
+            return true;
+        }
+
+        @Override
+        public int readBytes(long position, ByteBuffer target) throws IOException {
+            readBytesCalls.incrementAndGet();
+            if (gateReads.get()) {
+                heldStarted.countDown();
+                try {
+                    if (releaseHeld.await(10, TimeUnit.SECONDS) == false) {
+                        throw new IOException("timed out waiting to release held GET");
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException(e);
+                }
+            }
+            return raw.readBytes(position, target);
+        }
+
+        @Override
+        public Releasable startReadBytesAsync(
+            long position,
+            long length,
+            DirectBufferFactory factory,
+            Executor executor,
+            ActionListener<DirectReadBuffer> listener
+        ) {
+            if (holdAsync.get()) {
+                heldAsync.add(listener);
+                if (heldStarted != null && gateReads.get()) {
+                    heldStarted.countDown();
+                }
+                return () -> {};
+            }
+            listener.onResponse(new DirectReadBuffer(ByteBuffer.wrap(payload.clone()), () -> {}));
+            return () -> {};
+        }
+
+        private void completeOneHeldAsync() {
+            ActionListener<DirectReadBuffer> listener = heldAsync.poll();
+            if (listener != null) {
+                listener.onResponse(new DirectReadBuffer(ByteBuffer.wrap(payload.clone()), () -> {}));
+            }
+        }
+
+        private void completeAllHeldAsync() {
+            ActionListener<DirectReadBuffer> listener;
+            while ((listener = heldAsync.poll()) != null) {
+                listener.onResponse(new DirectReadBuffer(ByteBuffer.wrap(payload.clone()), () -> {}));
+            }
+        }
     }
 }
