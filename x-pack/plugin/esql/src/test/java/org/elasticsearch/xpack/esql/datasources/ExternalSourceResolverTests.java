@@ -5138,6 +5138,61 @@ public class ExternalSourceResolverTests extends ESTestCase {
         }
     }
 
+    /**
+     * Cold resolve -> stripped pinned non-anchor contributions + unstripped twin -> warm resolve folds exact
+     * global MIN/MAX with zero GETs.
+     */
+    public void testWarmCsvMinMaxWithStrippedPinnedContributionsFoldsWithZeroGets() throws Exception {
+        String glob = "s3://bucket/r2strip/*.csv";
+        String f0 = "s3://bucket/r2strip/f0.csv";
+        String f1 = "s3://bucket/r2strip/f1.csv";
+        String f2 = "s3://bucket/r2strip/f2.csv";
+        List<Attribute> schema = List.of(attr("x", DataType.LONG));
+        Map<String, List<Attribute>> schemas = Map.of(f0, schema, f1, schema, f2, schema);
+        List<StorageEntry> listing = List.of(entry(f0, 100), entry(f1, 200), entry(f2, 300));
+        StubStorageProvider provider = new StubStorageProvider(Map.of("s3://bucket/r2strip/", listing), schemas);
+        AtomicInteger metadataReads = new AtomicInteger();
+        try (ExternalSourceCacheService cacheService = new ExternalSourceCacheService(cacheEnabledSettings())) {
+            ExternalSourceResolver resolver = csvPromiseResolver(provider, schemas, Map.of(), cacheService, metadataReads);
+            Map<String, Object> config = configFor(FormatReader.SchemaResolution.FIRST_FILE_WINS);
+            ExternalSourceResolution.ResolvedSource cold = resolveFfw(resolver, glob, config, null);
+            assertEquals(1, metadataReads.get());
+            assertNotNull(cold.directStatsSeed());
+
+            String fp = cold.metadata().sourceMetadata().get(ExternalStats.CONFIG_FINGERPRINT_KEY) instanceof String s ? s : "";
+            String rc = ReadConfigFingerprint.of(schema, DeclaredReadSpec.NONE);
+            Map<String, List<Map<String, Object>>> unstripped = Map.of(
+                f0,
+                List.of(csvColStatsContribution(fp, rc, 10L, 10L, 20L)),
+                f1,
+                List.of(csvColStatsContribution(fp, rc, 20L, 5L, 30L)),
+                f2,
+                List.of(csvColStatsContribution(fp, rc, 30L, 1L, 50L))
+            );
+            Map<String, List<Map<String, Object>>> stripped = new LinkedHashMap<>();
+            stripped.put(f0, unstripped.get(f0));
+            stripped.put(
+                f1,
+                List.of(SourceStatisticsSerializer.removeColumnStatFamilies(unstripped.get(f1).getFirst(), Set.of("x"), false))
+            );
+            stripped.put(
+                f2,
+                List.of(SourceStatisticsSerializer.removeColumnStatFamilies(unstripped.get(f2).getFirst(), Set.of("x"), false))
+            );
+
+            cacheService.reconcileSourceStatsFromContributions(stripped, unstripped, List.of(cold.directStatsSeed()));
+
+            metadataReads.set(0);
+            ExternalSourceResolution.ResolvedSource warm = resolveFfw(resolver, glob, config, null);
+            assertEquals(0, metadataReads.get());
+            Map<String, Object> warmMeta = warm.metadata().sourceMetadata();
+            assertNotEquals(Boolean.TRUE, warmMeta.get(SourceStatisticsSerializer.STATS_PARTIAL));
+            assertEquals(60L, warmMeta.get(SourceStatisticsSerializer.STATS_ROW_COUNT));
+            assertEquals(1L, warmMeta.get(SourceStatisticsSerializer.columnMinKey("x")));
+            assertEquals(50L, warmMeta.get(SourceStatisticsSerializer.columnMaxKey("x")));
+        }
+    }
+
     private static Map<String, Object> csvColStatsContribution(
         @Nullable Object configFingerprint,
         String readConfig,

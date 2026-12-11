@@ -2329,7 +2329,7 @@ public class ExternalSourceResolver {
             schemaMap = Map.of();
         }
 
-        return new ExternalSourceResolution.ResolvedSource(extMetadata, listing, schemaMap, DeclaredReadSpec.NONE, directStatsSeed);
+        return new ExternalSourceResolution.ResolvedSource(extMetadata, listing, schemaMap).withDirectStatsSeed(directStatsSeed);
     }
 
     /**
@@ -6538,9 +6538,8 @@ public class ExternalSourceResolver {
             overlaidMetadata,
             resolved.fileList(),
             overlaidSchemaMap,
-            resolved.declaredReadSpec(),
-            resolved.directStatsSeed()
-        );
+            resolved.declaredReadSpec()
+        ).withDirectStatsSeed(resolved.directStatsSeed());
     }
 
     private SourceMetadata cachedResolveSingleSource(

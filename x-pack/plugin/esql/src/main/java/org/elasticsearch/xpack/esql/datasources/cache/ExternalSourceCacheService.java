@@ -35,6 +35,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -2038,7 +2039,10 @@ public class ExternalSourceCacheService implements Closeable {
             union.addAll(unstrippedStatsPerFile.keySet());
             paths = union;
         }
-        Map<DirectStatsSeed, List<PendingSeedWrite>> pendingSeedBatches = new LinkedHashMap<>();
+        // Key by identity so FileList.hashCode() is never computed per file on large listings, while keeping
+        // deterministic batch commit order in pendingSeedOrder.
+        Map<DirectStatsSeed, List<PendingSeedWrite>> pendingSeedBatches = new IdentityHashMap<>();
+        List<DirectStatsSeed> pendingSeedOrder = new ArrayList<>();
         for (String path : paths) {
             if (path == null) {
                 continue;
@@ -2148,22 +2152,31 @@ public class ExternalSourceCacheService implements Closeable {
                         );
                         StatisticsKey statsKey = StatisticsKey.of(fileKey, contributionReadConfig);
                         Map<String, Object> identity = statisticsIdentity(mtimeMillis, contributionFingerprint);
-                        pendingSeedBatches.computeIfAbsent(seed, k -> new ArrayList<>())
-                            .add(new PendingSeedWrite(statsKey, identity, unstrippedStats));
+                        List<PendingSeedWrite> batch = pendingSeedBatches.get(seed);
+                        if (batch == null) {
+                            batch = new ArrayList<>();
+                            pendingSeedBatches.put(seed, batch);
+                            pendingSeedOrder.add(seed);
+                        }
+                        batch.add(new PendingSeedWrite(statsKey, identity, unstrippedStats));
                     }
             }
         }
-        commitPendingSeedBatches(pendingSeedBatches);
+        commitPendingSeedBatches(pendingSeedOrder, pendingSeedBatches);
     }
 
-    private void commitPendingSeedBatches(Map<DirectStatsSeed, List<PendingSeedWrite>> pendingSeedBatches) {
-        if (pendingSeedBatches.isEmpty()) {
+    private void commitPendingSeedBatches(
+        List<DirectStatsSeed> pendingSeedOrder,
+        Map<DirectStatsSeed, List<PendingSeedWrite>> pendingSeedBatches
+    ) {
+        if (pendingSeedOrder.isEmpty()) {
             return;
         }
         synchronized (statsSeedCommitLock) {
             long maxEntry = statisticsStore.maxEntryBytes();
             long budget = statisticsStore.budgetBytes();
-            for (List<PendingSeedWrite> batch : pendingSeedBatches.values()) {
+            for (DirectStatsSeed seed : pendingSeedOrder) {
+                List<PendingSeedWrite> batch = pendingSeedBatches.get(seed);
                 long incrementalBytes = 0L;
                 List<Map.Entry<StatisticsKey, StatisticsRecord>> prepared = new ArrayList<>(batch.size());
                 boolean oversized = false;

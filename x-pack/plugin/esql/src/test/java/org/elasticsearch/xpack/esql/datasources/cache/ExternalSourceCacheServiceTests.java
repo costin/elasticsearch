@@ -3675,6 +3675,38 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
         }
     }
 
+    public void testDirectStatsSeedOverPathBudgetIsIgnored() {
+        try (ExternalSourceCacheService service = new ExternalSourceCacheService(defaultSettings())) {
+            int overBudget = ExternalSourceCacheService.MAX_SEED_PATHS + 1;
+            List<StorageEntry> entries = new ArrayList<>(overBudget);
+            for (int i = 0; i < overBudget; i++) {
+                entries.add(new StorageEntry(StoragePath.of("s3://bucket/seedcap/f" + i + ".csv"), 10L, Instant.EPOCH));
+            }
+            FileList fileList = GlobExpander.fileListOf(entries, "s3://bucket/seedcap/*.csv");
+            DatasetIdentity identity = TestDatasetIdentities.identity("csv", "", Map.of("format", "csv"));
+            ExternalSourceCacheService.DirectStatsSeed oversized = new ExternalSourceCacheService.DirectStatsSeed(
+                identity,
+                "fp",
+                "rc",
+                fileList
+            );
+            String firstPath = "s3://bucket/seedcap/f0.csv";
+            Map<String, Object> contribution = new LinkedHashMap<>();
+            contribution.put(ExternalStats.MTIME_MILLIS_KEY, 0L);
+            contribution.put(ExternalStats.CONFIG_FINGERPRINT_KEY, "fp");
+            contribution.put(ExternalStats.READ_CONFIG_FINGERPRINT_KEY, "rc");
+            contribution.put(SourceStatisticsSerializer.STATS_ROW_COUNT, 10L);
+
+            service.reconcileSourceStatsFromContributions(
+                Map.of(firstPath, List.of(contribution)),
+                Map.of(firstPath, List.of(contribution)),
+                List.of(oversized)
+            );
+            SchemaCacheKey key = SchemaCacheKey.build(firstPath, 0L, null, identity, false);
+            assertNull("over-cap DirectStatsSeed must not seed statisticsStore", service.getStatistics(StatisticsKey.of(key, "rc")));
+        }
+    }
+
     public void testPendingDatasetAggregateRegistryEvictsWhenTotalPathBudgetExceeded() {
         // Cross-descriptor path budget: many mid-size globs whose stored paths sum past the budget must
         // evict the oldest descriptors (not just the count bound), keeping total stored paths in check.
