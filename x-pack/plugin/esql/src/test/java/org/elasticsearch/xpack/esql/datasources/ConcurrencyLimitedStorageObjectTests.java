@@ -36,6 +36,7 @@ import java.util.Locale;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.hamcrest.Matchers.containsString;
@@ -424,5 +425,64 @@ public class ConcurrencyLimitedStorageObjectTests extends ESTestCase {
         assertThat(error.get(), instanceOf(TaskCancelledException.class));
         assertEquals(1, limiter.availablePermits());
         verify(delegate, never()).startReadBytesAsync(anyLong(), anyLong(), any(), any(), any());
+    }
+
+    public void testInlineFailingCallbackDoesNotDoubleReleasePermitOrOversubscribe() throws Exception {
+        ConcurrencyLimiter limiter = new ConcurrencyLimiter("s3", new ExternalSourceSettings.BlobStoreConcurrency(2, false));
+        limiter.acquire(); // unrelated active hold
+        byte[] payload = "abcdefgh".getBytes(StandardCharsets.UTF_8);
+        StorageObject delegate = new ByteArrayStorageObject(StoragePath.of("s3://bucket/inline"), payload, 0, payload.length);
+        ConcurrencyLimitedStorageObject limited = new ConcurrencyLimitedStorageObject(delegate, limiter);
+
+        // 1. Barging startReadBytesAsync overload with inline executor (StorageObject default)
+        AtomicInteger bargeFailures = new AtomicInteger();
+        RuntimeException bargeBoom = expectThrows(
+            RuntimeException.class,
+            () -> limited.startReadBytesAsync(0, 4, FACTORY, Runnable::run, new ActionListener<>() {
+                @Override
+                public void onResponse(DirectReadBuffer buf) {
+                    throw new RuntimeException("inline barge callback boom");
+                }
+
+                @Override
+                public void onFailure(Exception e) {
+                    bargeFailures.incrementAndGet();
+                }
+            }, true)
+        );
+        assertThat(bargeBoom.getMessage(), containsString("inline barge callback boom"));
+        assertEquals(0, bargeFailures.get());
+        assertEquals("unrelated hold must stay accounted for", 1, limiter.holders());
+        assertEquals("only the completed op's permit may be returned", 1, limiter.availablePermits());
+        assertTrue(limiter.tryAcquire());
+        assertFalse("limiter must not oversubscribe beyond capacity 2", limiter.tryAcquire());
+        limiter.release();
+
+        // 2. ByteBuffer readBytesAsync overload with inline executor (StorageObject catches and invokes onFailure)
+        AtomicInteger bufferResponses = new AtomicInteger();
+        AtomicInteger bufferFailures = new AtomicInteger();
+        limited.readBytesAsync(0, ByteBuffer.allocate(4), Runnable::run, new ActionListener<>() {
+            @Override
+            public void onResponse(Integer read) {
+                bufferResponses.incrementAndGet();
+                throw new RuntimeException("inline buffer callback boom");
+            }
+
+            @Override
+            public void onFailure(Exception e) {
+                bufferFailures.incrementAndGet();
+            }
+        });
+        assertEquals(1, bufferResponses.get());
+        assertEquals(0, bufferFailures.get());
+        assertEquals("unrelated hold must stay accounted for", 1, limiter.holders());
+        assertEquals("only the completed op's permit may be returned", 1, limiter.availablePermits());
+        assertTrue(limiter.tryAcquire());
+        assertFalse("limiter must not oversubscribe beyond capacity 2", limiter.tryAcquire());
+        limiter.release();
+
+        limiter.release();
+        assertEquals(0, limiter.holders());
+        assertEquals(2, limiter.availablePermits());
     }
 }

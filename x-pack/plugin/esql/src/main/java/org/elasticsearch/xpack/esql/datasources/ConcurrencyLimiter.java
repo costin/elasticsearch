@@ -158,65 +158,81 @@ class ConcurrencyLimiter implements AdmissionGate {
         long startNanos = System.nanoTime();
         long deadlineNanos = startNanos + TimeUnit.MILLISECONDS.toNanos(acquireTimeoutMs);
         List<Runnable> completions = List.of();
+        asyncLock.lockInterruptibly();
+        boolean lockHeld = true;
         try {
-            while (true) {
-                List<Runnable> batch = List.of();
-                asyncLock.lockInterruptibly();
-                try {
-                    dispatchLocked();
-                    batch = takePendingCompletions();
-                    if (syncWaiters.isEmpty() && asyncWaiters.isEmpty() && inFlight < maxPermits) {
-                        inFlight++;
-                        completions = batch;
-                        break;
-                    }
-                    if (batch.isEmpty()) {
-                        if (InlineCompletionDrain.draining()) {
-                            throw new TimeoutException("sync acquire from a grant continuation; wait on the ticket instead");
-                        }
-                        AdmissionTracker.Wait tracked = tracker.waitStarted(name(), Thread.currentThread().getName());
-                        SyncWaiter waiter = new SyncWaiter(startNanos, deadlineNanos, asyncLock.newCondition());
-                        syncWaiters.addLast(waiter);
-                        boolean acquired = false;
-                        try {
-                            while (true) {
-                                if (Thread.interrupted()) {
-                                    throw new InterruptedException();
-                                }
-                                long waitNanos = waiter.deadlineNanos - System.nanoTime();
-                                if (waitNanos <= 0 || waiter.expired) {
-                                    throw new TimeoutException(timeoutMessage());
-                                }
-                                if (waiter.granted) {
-                                    break;
-                                }
-                                waiter.condition.awaitNanos(waitNanos);
-                            }
-                            tracked.granted();
-                            acquired = true;
-                            break;
-                        } finally {
-                            syncWaiters.remove(waiter);
-                            if (acquired == false) {
-                                if (waiter.granted) {
-                                    assert inFlight > 0 : "inFlight=" + inFlight;
-                                    if (inFlight > 0) {
-                                        inFlight--;
-                                    }
-                                    dispatchLocked();
-                                    completions = takePendingCompletions();
-                                }
-                                tracked.finished();
-                            }
-                        }
-                    }
-                } finally {
-                    asyncLock.unlock();
+            dispatchLocked();
+            List<Runnable> initialBatch = takePendingCompletions();
+            if (syncWaiters.isEmpty() && asyncWaiters.isEmpty() && inFlight < maxPermits) {
+                inFlight++;
+                completions = initialBatch;
+            } else {
+                completions = initialBatch;
+                if (InlineCompletionDrain.draining()) {
+                    throw new TimeoutException("sync acquire from a grant continuation; wait on the ticket instead");
                 }
-                runCompletions(batch);
+                AdmissionTracker.Wait tracked = tracker.waitStarted(name(), Thread.currentThread().getName());
+                SyncWaiter waiter = new SyncWaiter(startNanos, deadlineNanos, asyncLock.newCondition());
+                syncWaiters.addLast(waiter);
+                boolean acquired = false;
+                try {
+                    if (initialBatch.isEmpty() == false) {
+                        if (Thread.interrupted()) {
+                            throw new InterruptedException();
+                        }
+                        if (waiter.deadlineNanos - System.nanoTime() <= 0 || waiter.expired) {
+                            throw new TimeoutException(timeoutMessage());
+                        }
+                        if (waiter.granted == false) {
+                            completions = List.of();
+                            asyncLock.unlock();
+                            lockHeld = false;
+                            try {
+                                runCompletions(initialBatch);
+                            } finally {
+                                asyncLock.lock();
+                                lockHeld = true;
+                            }
+                        }
+                    }
+                    while (true) {
+                        if (Thread.interrupted()) {
+                            throw new InterruptedException();
+                        }
+                        long waitNanos = waiter.deadlineNanos - System.nanoTime();
+                        if (waitNanos <= 0 || waiter.expired) {
+                            throw new TimeoutException(timeoutMessage());
+                        }
+                        if (waiter.granted) {
+                            break;
+                        }
+                        waiter.condition.awaitNanos(waitNanos);
+                    }
+                    tracked.granted();
+                    acquired = true;
+                } finally {
+                    syncWaiters.remove(waiter);
+                    if (acquired == false) {
+                        if (waiter.granted) {
+                            assert inFlight > 0 : "inFlight=" + inFlight;
+                            if (inFlight > 0) {
+                                inFlight--;
+                            }
+                            dispatchLocked();
+                            completions = takePendingCompletions();
+                        }
+                        tracked.finished();
+                    }
+                }
             }
         } finally {
-            runCompletions(completions);
+            try {
+                if (lockHeld) {
+                    asyncLock.unlock();
+                }
+            } finally {
+                runCompletions(completions);
+            }
         }
         long waitMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
         if (waitMs > WARN_WAIT_THRESHOLD_MS) {
@@ -672,20 +688,34 @@ class ConcurrencyLimiter implements AdmissionGate {
                 cancelError = e;
             }
             if (isCancelled) {
-                tracked.finished();
-                release();
-                listener.onFailure(cancelError != null ? cancelError : cancelled());
+                try {
+                    tracked.finished();
+                } catch (Exception e) {
+                    logger.warn("admission tracker finished callback failed", e);
+                } finally {
+                    release();
+                    listener.onFailure(cancelError != null ? cancelError : cancelled());
+                }
                 return;
             }
-            tracked.granted();
+            try {
+                tracked.granted();
+            } catch (Exception e) {
+                logger.warn("admission tracker granted callback failed", e);
+            }
             listener.onResponse(null);
         }
 
         private void fail(Exception e) {
             pendingCompletions.add(() -> {
                 if (completed.compareAndSet(false, true)) {
-                    tracked.finished();
-                    listener.onFailure(e);
+                    try {
+                        tracked.finished();
+                    } catch (Exception trackerError) {
+                        logger.warn("admission tracker finished callback failed", trackerError);
+                    } finally {
+                        listener.onFailure(e);
+                    }
                 }
             });
         }

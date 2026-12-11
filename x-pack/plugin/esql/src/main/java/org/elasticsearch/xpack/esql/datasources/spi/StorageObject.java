@@ -269,6 +269,7 @@ public interface StorageObject {
         // listener permanently uncompleted.
         final DirectReadBuffer drb;
         boolean submitted = false;
+        boolean[] started = new boolean[1];
         try {
             drb = factory.allocateWritableWindow((int) length);
         } catch (Exception e) {
@@ -277,6 +278,7 @@ public interface StorageObject {
         }
         try {
             executor.execute(() -> {
+                started[0] = true;
                 try {
                     int read = Math.max(0, readBytes(position, drb.buffer()));
                     drb.buffer().position(0).limit(read);
@@ -300,7 +302,7 @@ public interface StorageObject {
             });
             submitted = true;
         } finally {
-            if (submitted == false) {
+            if (submitted == false && started[0] == false) {
                 // Executor rejected (saturated queue, shutdown) — release the buffer eagerly so it
                 // does not stay charged against the breaker for the lifetime of the JVM.
                 drb.close();
