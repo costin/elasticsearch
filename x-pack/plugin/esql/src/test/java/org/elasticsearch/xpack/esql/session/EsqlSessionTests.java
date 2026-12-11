@@ -19,8 +19,13 @@ import org.elasticsearch.cluster.metadata.DatasetMetadata;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
+import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
+import org.elasticsearch.compute.data.BlockFactory;
+import org.elasticsearch.compute.data.Page;
+import org.elasticsearch.compute.operator.CloseableIterator;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
@@ -30,6 +35,8 @@ import org.elasticsearch.index.query.QueryBuilders;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.transport.RemoteClusterAware;
+import org.elasticsearch.xpack.encryption.spi.EncryptedData;
+import org.elasticsearch.xpack.encryption.spi.EncryptionService;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.action.EsqlExecutionInfo;
 import org.elasticsearch.xpack.esql.action.EsqlQueryRequest;
@@ -44,6 +51,9 @@ import org.elasticsearch.xpack.esql.core.expression.UnresolvedAttribute;
 import org.elasticsearch.xpack.esql.core.querydsl.QueryDslTimestampBoundsExtractor;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.datasources.DataSourceCapabilities;
+import org.elasticsearch.xpack.esql.datasources.DataSourceCredentials;
+import org.elasticsearch.xpack.esql.datasources.DataSourceModule;
 import org.elasticsearch.xpack.esql.datasources.DatasetClosedException;
 import org.elasticsearch.xpack.esql.datasources.DeclaredReadSpec;
 import org.elasticsearch.xpack.esql.datasources.ExternalSchema;
@@ -55,16 +65,34 @@ import org.elasticsearch.xpack.esql.datasources.PartitionSpec;
 import org.elasticsearch.xpack.esql.datasources.SchemaReconciliation;
 import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
 import org.elasticsearch.xpack.esql.datasources.StorageEntry;
+import org.elasticsearch.xpack.esql.datasources.StorageIterator;
+import org.elasticsearch.xpack.esql.datasources.TextAggregatePushdownSupport;
 import org.elasticsearch.xpack.esql.datasources.cache.ExternalSourceCacheService;
 import org.elasticsearch.xpack.esql.datasources.cache.ExternalStats;
+import org.elasticsearch.xpack.esql.datasources.cache.ReadConfigFingerprint;
 import org.elasticsearch.xpack.esql.datasources.cache.SchemaCacheEntry;
 import org.elasticsearch.xpack.esql.datasources.cache.SchemaCacheKey;
 import org.elasticsearch.xpack.esql.datasources.cache.StatisticsKey;
 import org.elasticsearch.xpack.esql.datasources.cache.TestDatasetIdentities;
 import org.elasticsearch.xpack.esql.datasources.glob.FolderRangePredicate;
 import org.elasticsearch.xpack.esql.datasources.glob.GlobExpander;
+import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
+import org.elasticsearch.xpack.esql.datasources.spi.AggregatePushdownSupport;
+import org.elasticsearch.xpack.esql.datasources.spi.Configured;
+import org.elasticsearch.xpack.esql.datasources.spi.DataSourcePlugin;
+import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
+import org.elasticsearch.xpack.esql.datasources.spi.FormatReaderFactory;
+import org.elasticsearch.xpack.esql.datasources.spi.FormatSpec;
+import org.elasticsearch.xpack.esql.datasources.spi.NoConfigFormatReader;
+import org.elasticsearch.xpack.esql.datasources.spi.PassThroughRowPositionStrategy;
+import org.elasticsearch.xpack.esql.datasources.spi.RowPositionStrategy;
 import org.elasticsearch.xpack.esql.datasources.spi.SimpleSourceMetadata;
+import org.elasticsearch.xpack.esql.datasources.spi.SourceMetadata;
+import org.elasticsearch.xpack.esql.datasources.spi.StorageChildren;
+import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
+import org.elasticsearch.xpack.esql.datasources.spi.StorageProvider;
+import org.elasticsearch.xpack.esql.datasources.spi.StorageProviderFactory;
 import org.elasticsearch.xpack.esql.dsltranslate.ViewRequestFilterRewriter;
 import org.elasticsearch.xpack.esql.expression.function.EsqlFunctionRegistry;
 import org.elasticsearch.xpack.esql.expression.function.UnresolvedFunction;
@@ -94,14 +122,17 @@ import org.elasticsearch.xpack.esql.plan.logical.UnresolvedExternalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.UnresolvedRelation;
 import org.elasticsearch.xpack.esql.plan.logical.join.AbstractInSubqueryJoin;
 
+import java.io.InputStream;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.NoSuchElementException;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -1919,5 +1950,366 @@ public class EsqlSessionTests extends ESTestCase {
 
         assertThat(executionInfo.datasets(), containsInAnyOrder("sales", "returns", "clicks"));
         assertThat(executionInfo.dataSources(), containsInAnyOrder("s3_main", "gcs_web"));
+    }
+
+    /**
+     * Multi-file FIRST_FILE_WINS CSV MIN/MAX end-to-end through EsqlSession's real collectPinnedReads and
+     * stripPinnedContributions: cold resolve reads only the anchor, data-node WholeFile + StripeFragment
+     * contributions are stripped for pinned non-anchor files before cache reconciliation, yet the unstripped
+     * twin seeds statisticsStore via PendingStatsSeed so warm MIN/MAX folds all files with zero GETs.
+     */
+    public void testWarmCsvMinMaxThroughRealStripPinnedContributionsFoldsWithZeroGets() throws Exception {
+        String aPath = "s3://bucket/a.csv";
+        String bPath = "s3://bucket/b.csv";
+        String cPath = "s3://bucket/c.csv";
+        String glob = "s3://bucket/*.csv";
+        List<Attribute> anchorSchema = List.of(new ReferenceAttribute(EMPTY, "v", DataType.INTEGER));
+        List<StorageEntry> entries = List.of(
+            new StorageEntry(StoragePath.of(aPath), 100L, Instant.ofEpochMilli(1000L)),
+            new StorageEntry(StoragePath.of(bPath), 100L, Instant.ofEpochMilli(2000L)),
+            new StorageEntry(StoragePath.of(cPath), 200L, Instant.ofEpochMilli(3000L))
+        );
+        AtomicInteger metadataReads = new AtomicInteger();
+
+        StorageProvider storageProvider = new StorageProvider() {
+            @Override
+            public StorageChildren listChildren(StoragePath prefix, int limit) {
+                return null;
+            }
+
+            @Override
+            public StorageObject newObject(StoragePath path) {
+                return newObject(path, 0L);
+            }
+
+            @Override
+            public StorageObject newObject(StoragePath path, long length) {
+                return new StubTestStorageObject(path, length);
+            }
+
+            @Override
+            public StorageObject newObject(StoragePath path, long length, Instant lastModified) {
+                return new StubTestStorageObject(path, length);
+            }
+
+            @Override
+            public StorageIterator listObjects(StoragePath prefix, boolean recursive) {
+                return new StorageIterator() {
+                    private final Iterator<StorageEntry> it = entries.iterator();
+
+                    @Override
+                    public boolean hasNext() {
+                        return it.hasNext();
+                    }
+
+                    @Override
+                    public StorageEntry next() {
+                        if (it.hasNext() == false) {
+                            throw new NoSuchElementException();
+                        }
+                        return it.next();
+                    }
+
+                    @Override
+                    public void close() {}
+                };
+            }
+
+            @Override
+            public boolean exists(StoragePath path) {
+                return aPath.equals(path.toString()) || bPath.equals(path.toString()) || cPath.equals(path.toString());
+            }
+
+            @Override
+            public List<String> supportedSchemes() {
+                return List.of("s3");
+            }
+
+            @Override
+            public void close() {}
+        };
+
+        NoConfigFormatReader csvReader = new NoConfigFormatReader() {
+            @Override
+            public String formatName() {
+                return "csv";
+            }
+
+            @Override
+            public List<String> fileExtensions() {
+                return List.of(".csv");
+            }
+
+            @Override
+            public RowPositionStrategy rowPositionStrategy() {
+                return PassThroughRowPositionStrategy.INSTANCE;
+            }
+
+            @Override
+            public AggregatePushdownSupport aggregatePushdownSupport() {
+                return new TextAggregatePushdownSupport();
+            }
+
+            @Override
+            public SourceMetadata metadata(StorageObject object) {
+                metadataReads.incrementAndGet();
+                assertEquals(aPath, object.path().toString());
+                Map<String, Object> anchorStats = Map.of(
+                    SourceStatisticsSerializer.STATS_ROW_COUNT,
+                    2L,
+                    SourceStatisticsSerializer.columnValueCountKey("v"),
+                    2L,
+                    SourceStatisticsSerializer.columnNullCountKey("v"),
+                    0L,
+                    SourceStatisticsSerializer.columnMinKey("v"),
+                    10,
+                    SourceStatisticsSerializer.columnMaxKey("v"),
+                    20
+                );
+                return new SimpleSourceMetadata(anchorSchema, "csv", object.path().toString(), null, null, anchorStats, Map.of());
+            }
+
+            @Override
+            public CloseableIterator<Page> read(StorageObject object, FormatReadContext context) {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override
+            public void close() {}
+        };
+
+        DataSourcePlugin plugin = new DataSourcePlugin() {
+            @Override
+            public Set<String> supportedSchemes() {
+                return Set.of("s3");
+            }
+
+            @Override
+            public Set<FormatSpec> formatSpecs() {
+                return Set.of(FormatSpec.of("csv", ".csv"));
+            }
+
+            @Override
+            public Map<String, StorageProviderFactory> storageProviders(Settings settings) {
+                return Map.of("s3", new StorageProviderFactory() {
+                    @Override
+                    public StorageProvider create(Settings s) {
+                        return storageProvider;
+                    }
+
+                    @Override
+                    public Configured<StorageProvider> createTrackingConsumedKeys(Settings s, Map<String, Object> config) {
+                        if (config == null || config.isEmpty()) {
+                            return Configured.empty(storageProvider);
+                        }
+                        return new Configured<>(
+                            storageProvider,
+                            Set.copyOf(config.keySet()),
+                            Configured.identityOf(config, Set.of("endpoint", "region")),
+                            ""
+                        );
+                    }
+                });
+            }
+
+            @Override
+            public Map<String, FormatReaderFactory> formatReaders(Settings settings) {
+                return Map.of("csv", (s, bf) -> csvReader);
+            }
+        };
+
+        EncryptionService noOpEncryption = new EncryptionService() {
+            @Override
+            public EncryptedData encrypt(byte[] bytes) {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override
+            public byte[] decrypt(EncryptedData encryptedData) {
+                throw new UnsupportedOperationException();
+            }
+        };
+
+        List<DataSourcePlugin> plugins = List.of(plugin);
+        BlockFactory blockFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(NoopCircuitBreaker.INSTANCE).build();
+        try (
+            DataSourceModule module = new DataSourceModule(
+                plugins,
+                DataSourceCapabilities.build(plugins),
+                Settings.EMPTY,
+                blockFactory,
+                EsExecutors.DIRECT_EXECUTOR_SERVICE,
+                new DataSourceCredentials(noOpEncryption),
+                () -> false
+            );
+            ExternalSourceCacheService cache = new ExternalSourceCacheService(Settings.EMPTY)
+        ) {
+            ExternalSourceResolver resolver = new ExternalSourceResolver(
+                EsExecutors.DIRECT_EXECUTOR_SERVICE,
+                module,
+                Settings.EMPTY,
+                cache
+            );
+            Map<String, Object> queryConfig = Map.of("format", "csv", "schema_resolution", "first_file_wins");
+            ExternalSourceSpec spec = new ExternalSourceSpec(glob, queryConfig);
+
+            PlainActionFuture<ExternalSourceResolution> coldFuture = new PlainActionFuture<>();
+            resolver.resolve(List.of(spec), null, null, Set.of(spec), Set.of(), null, coldFuture);
+            ExternalSourceResolution.ResolvedSource cold = coldFuture.actionGet().resolved().get(spec);
+            assertNotNull(cold);
+            assertEquals("cold FIRST_FILE_WINS must read only anchor", 1, metadataReads.get());
+
+            ExternalRelation relation = new ExternalRelation(
+                EMPTY,
+                spec.path(),
+                cold.metadata(),
+                cold.metadata().schema(),
+                cold.fileList(),
+                cold.schemaMap()
+            ).withDirectStatsSeed(cold.directStatsSeed());
+            assertNotNull("eligible cold FIRST_FILE_WINS relation must carry DirectStatsSeed", relation.directStatsSeed());
+
+            Map<String, EsqlSession.PinnedColumns> pinnedReads = new HashMap<>();
+            EsqlSession.collectPinnedReads(relation, false, pinnedReads);
+            assertEquals(Set.of(bPath, cPath), pinnedReads.keySet());
+            assertEquals(Set.of("v"), pinnedReads.get(bPath).columns());
+            assertEquals(Set.of("v"), pinnedReads.get(cPath).columns());
+
+            String boundReadConfig = ReadConfigFingerprint.of(cold.metadata().schema(), DeclaredReadSpec.NONE);
+            // 1. COUNT(*)-only execution reconciles row counts, then a separate MIN(v) execution seeds extrema
+            // with its own DirectStatsSeed (proving no lingering registry state interferes across phases).
+            Map<String, List<Map<String, Object>>> countCaptured = Map.of(
+                aPath,
+                List.of(rowCountContribution(1000L, boundReadConfig, 2L)),
+                bPath,
+                List.of(rowCountContribution(2000L, boundReadConfig, 2L)),
+                cPath,
+                List.of(rowCountContribution(3000L, boundReadConfig, 2L))
+            );
+            cache.reconcileSourceStatsFromContributions(
+                EsqlSession.stripPinnedContributions(countCaptured, pinnedReads),
+                countCaptured,
+                List.of(relation.directStatsSeed())
+            );
+
+            PlainActionFuture<ExternalSourceResolution> minColdFuture = new PlainActionFuture<>();
+            resolver.resolve(List.of(spec), null, null, Set.of(spec), Set.of(), null, minColdFuture);
+            ExternalSourceResolution.ResolvedSource minCold = minColdFuture.actionGet().resolved().get(spec);
+            assertNotNull(minCold);
+            assertNotNull(minCold.directStatsSeed());
+
+            Map<String, List<Map<String, Object>>> captured = Map.of(
+                aPath,
+                List.of(colContribution(1000L, boundReadConfig, 2L, 10, 20)),
+                bPath,
+                List.of(colContribution(2000L, boundReadConfig, 2L, 5, 30)),
+                cPath,
+                List.of(
+                    stripeColContribution(3000L, boundReadConfig, 0L, 0L, 100L, false, 1L, 1, 15),
+                    stripeColContribution(3000L, boundReadConfig, 1L, 100L, 200L, true, 1L, 50, 50)
+                )
+            );
+            Map<String, List<Map<String, Object>>> stripped = EsqlSession.stripPinnedContributions(captured, pinnedReads);
+            assertFalse(stripped.get(bPath).getFirst().containsKey(SourceStatisticsSerializer.columnMinKey("v")));
+            assertFalse(stripped.get(cPath).get(0).containsKey(SourceStatisticsSerializer.columnMinKey("v")));
+            assertFalse(stripped.get(cPath).get(1).containsKey(SourceStatisticsSerializer.columnMaxKey("v")));
+
+            cache.reconcileSourceStatsFromContributions(stripped, captured, List.of(minCold.directStatsSeed()));
+
+            PlainActionFuture<ExternalSourceResolution> warmFuture = new PlainActionFuture<>();
+            resolver.resolve(List.of(spec), null, null, Set.of(spec), Set.of(), null, warmFuture);
+            ExternalSourceResolution.ResolvedSource warm = warmFuture.actionGet().resolved().get(spec);
+            assertNotNull(warm);
+            assertEquals("warm MIN/MAX must fold with zero new metadata reads", 1, metadataReads.get());
+
+            Map<String, Object> warmMeta = warm.metadata().sourceMetadata();
+            assertNotEquals(Boolean.TRUE, warmMeta.get(SourceStatisticsSerializer.STATS_PARTIAL));
+            assertEquals(6L, warmMeta.get(SourceStatisticsSerializer.STATS_ROW_COUNT));
+            assertEquals(6L, warmMeta.get(SourceStatisticsSerializer.columnValueCountKey("v")));
+            assertEquals(0L, warmMeta.get(SourceStatisticsSerializer.columnNullCountKey("v")));
+            assertEquals(1, warmMeta.get(SourceStatisticsSerializer.columnMinKey("v")));
+            assertEquals(50, warmMeta.get(SourceStatisticsSerializer.columnMaxKey("v")));
+        }
+    }
+
+    private static Map<String, Object> rowCountContribution(long mtimeMillis, String readConfig, long rows) {
+        Map<String, Object> map = new HashMap<>();
+        map.put(ExternalStats.MTIME_MILLIS_KEY, mtimeMillis);
+        map.put(ExternalStats.CONFIG_FINGERPRINT_KEY, "");
+        map.put(ExternalStats.READ_CONFIG_FINGERPRINT_KEY, readConfig);
+        map.put(SourceStatisticsSerializer.STATS_ROW_COUNT, rows);
+        return map;
+    }
+
+    private static Map<String, Object> colContribution(long mtimeMillis, String readConfig, long rows, int min, int max) {
+        Map<String, Object> map = rowCountContribution(mtimeMillis, readConfig, rows);
+        map.put(SourceStatisticsSerializer.columnValueCountKey("v"), rows);
+        map.put(SourceStatisticsSerializer.columnNullCountKey("v"), 0L);
+        map.put(SourceStatisticsSerializer.columnMinKey("v"), min);
+        map.put(SourceStatisticsSerializer.columnMaxKey("v"), max);
+        return map;
+    }
+
+    private static Map<String, Object> stripeColContribution(
+        long mtimeMillis,
+        String readConfig,
+        long ordinal,
+        long start,
+        long end,
+        boolean isLast,
+        long rows,
+        int min,
+        int max
+    ) {
+        Map<String, Object> map = colContribution(mtimeMillis, readConfig, rows, min, max);
+        map.put(ExternalStats.PARTIAL_CHUNK_KEY, true);
+        map.put(ExternalStats.STRIPE_SIZE_KEY, 100L);
+        map.put(ExternalStats.STRIPE_ORDINAL_KEY, ordinal);
+        map.put(ExternalStats.COVERAGE_START_KEY, start);
+        map.put(ExternalStats.COVERAGE_END_KEY, end);
+        map.put(ExternalStats.STRIPE_AT_START_KEY, true);
+        map.put(ExternalStats.STRIPE_AT_END_KEY, true);
+        map.put(ExternalStats.COVERAGE_IS_LAST_KEY, isLast);
+        return map;
+    }
+
+    private static final class StubTestStorageObject extends AbstractTestStorageObject {
+        private final StoragePath path;
+        private final long length;
+
+        StubTestStorageObject(StoragePath path, long length) {
+            this.path = path;
+            this.length = length;
+        }
+
+        @Override
+        public InputStream newStream() {
+            return InputStream.nullInputStream();
+        }
+
+        @Override
+        public InputStream newStream(long position, long length) {
+            return InputStream.nullInputStream();
+        }
+
+        @Override
+        public long length() {
+            return length;
+        }
+
+        @Override
+        public Instant lastModified() {
+            return Instant.EPOCH;
+        }
+
+        @Override
+        public boolean exists() {
+            return true;
+        }
+
+        @Override
+        public StoragePath path() {
+            return path;
+        }
     }
 }

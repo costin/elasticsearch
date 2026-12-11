@@ -946,7 +946,13 @@ public class ExternalSourceResolver {
                 finalSource = resolvedSource;
                 effectiveReadSpec = declaredReadSpec;
             }
-            resolved.put(spec, finalSource.withDeclaredReadSpec(effectiveReadSpec));
+            ExternalSourceResolution.ResolvedSource annotated = finalSource.withDeclaredReadSpec(effectiveReadSpec);
+            ExternalSourceCacheService.DirectStatsSeed seed = annotated.directStatsSeed();
+            if (seed != null) {
+                String executedReadConfig = commonReadConfigOf(annotated.schemaMap(), effectiveReadSpec);
+                annotated = annotated.withDirectStatsSeed(executedReadConfig != null ? seed.withBoundReadConfig(executedReadConfig) : null);
+            }
+            resolved.put(spec, annotated);
             // The spec, not the raw path: its toString redacts a pre-signed URL.
             LOGGER.debug("Successfully resolved external source: {}", spec);
             // Dispatch to the executor rather than calling directly: on a cache-hit the callback fires
@@ -1799,14 +1805,19 @@ public class ExternalSourceResolver {
                 // a structurally malformed row is dropped there too. What makes null_field safe here is
                 // narrower: nothing strips its count, so an unread file costs it nothing. A resolve
                 // registering no promise is unaffected, so the stop still applies there.
-                boolean everyFileNeededForThePromise = datasetPrefetch.key() != null && resolvesToSkipRow(base.sourceType(), config);
+                boolean skipRow = resolvesToSkipRow(base.sourceType(), config);
+                boolean everyFileNeededForThePromise = datasetPrefetch.key() != null && skipRow;
+                boolean useR2CacheOnly = FILE_TYPED_FORMATS.contains(base.sourceType()) == false && skipRow == false;
+                EffectiveFirstFileWinsRead effectiveRead = effectiveFirstFileWinsRead(base.schema(), base.sourceType(), declaredMapping);
                 // Filled by the gather below, before this listener runs. The fold drops each file's column
                 // map as it completes; file-level counts are what the schema map keeps.
-                Map<String, String> ffwReadConfigs = new HashMap<>(listing.fileCount());
+                Map<String, String> ffwReadConfigs = useR2CacheOnly ? null : new HashMap<>(listing.fileCount());
                 Map<StoragePath, Map<String, DataType>> ffwInferredTypes = new HashMap<>();
                 Map<StoragePath, SourceStatistics> ffwSlimStats = new HashMap<>();
+                ExternalSourceCacheService.DirectStatsSeed[] seedHolder = new ExternalSourceCacheService.DirectStatsSeed[1];
+                List<Attribute> foldSchema = useR2CacheOnly ? effectiveRead.physicalPerFileSchema() : base.schema();
                 RunningFileStatsFold fold = RunningFileStatsFold.firstFileWins(
-                    attributesToTypeMap(base.schema()),
+                    attributesToTypeMap(foldSchema),
                     implicitNulls,
                     declaredTypeColumns
                 );
@@ -1814,6 +1825,7 @@ public class ExternalSourceResolver {
                     try {
                         Map<String, Object> effective = applyDatasetAggregate(
                             ffwReadConfigs,
+                            useR2CacheOnly ? effectiveRead.boundReadConfig() : null,
                             datasetPrefetch,
                             aggregatedStats,
                             listing,
@@ -1828,15 +1840,34 @@ public class ExternalSourceResolver {
                                 secretIdentity,
                                 config,
                                 ffwInferredTypes,
-                                ffwSlimStats
+                                ffwSlimStats,
+                                seedHolder[0]
                             )
                         );
                     } catch (Exception e) {
                         listener.onFailure(e);
                     }
                 }, listener::onFailure);
-                if (cacheable) {
-                    String boundReadConfig = ReadConfigFingerprint.of(base.schema(), declaredReadSpecOf(declaredMapping));
+                if (useR2CacheOnly) {
+                    if (cacheable) {
+                        resolveFirstFileWinsFromCacheOnly(
+                            listing,
+                            base,
+                            storageIdentity,
+                            secretIdentity,
+                            config,
+                            fold,
+                            ffwInferredTypes,
+                            ffwSlimStats,
+                            effectiveRead,
+                            seedHolder,
+                            statsListener
+                        );
+                    } else {
+                        statsListener.onResponse(null);
+                    }
+                } else if (cacheable) {
+                    String boundReadConfig = effectiveRead.boundReadConfig();
                     long anchorEstimatedBytes = -1L;
                     ExternalSourceMetadata gatherAnchor = anchorMetadata;
                     if (anchorMetadata instanceof CacheBackedMetadata cachedAnchor) {
@@ -1896,14 +1927,245 @@ public class ExternalSourceResolver {
                 // path produces, which downstream already handles (SplitStats.resolveEffectiveStats returns null
                 // rather than consuming anchor stats as global). STATS_FILE_COUNT, stamped above, is preserved.
                 listener.onResponse(
-                    finishFirstFileWins(discovery, markStatsAsPartial(base), storageIdentity, secretIdentity, config, Map.of(), Map.of())
+                    finishFirstFileWins(
+                        discovery,
+                        markStatsAsPartial(base),
+                        storageIdentity,
+                        secretIdentity,
+                        config,
+                        Map.of(),
+                        Map.of(),
+                        null
+                    )
                 );
             } else {
-                listener.onResponse(finishFirstFileWins(discovery, base, storageIdentity, secretIdentity, config, Map.of(), Map.of()));
+                listener.onResponse(
+                    finishFirstFileWins(discovery, base, storageIdentity, secretIdentity, config, Map.of(), Map.of(), null)
+                );
             }
         } catch (Exception e) {
             listener.onFailure(e);
         }
+    }
+
+    private record EffectiveFirstFileWinsRead(
+        List<Attribute> logicalPerFileSchema,
+        List<Attribute> physicalPerFileSchema,
+        DeclaredReadSpec effectiveReadSpec,
+        String boundReadConfig
+    ) {}
+
+    private EffectiveFirstFileWinsRead effectiveFirstFileWinsRead(
+        List<Attribute> basePhysicalSchema,
+        String sourceType,
+        @Nullable DatasetMapping declaredMapping
+    ) {
+        if (declaredMapping == null || isDeclaredSchema(declaredMapping)) {
+            DeclaredReadSpec spec = declaredReadSpecOf(declaredMapping);
+            List<Attribute> physical = basePhysicalSchema;
+            if (spec.renames().isEmpty() == false && basePhysicalSchema != null) {
+                List<Attribute> translated = new ArrayList<>(basePhysicalSchema.size());
+                for (Attribute a : basePhysicalSchema) {
+                    String phys = PhysicalNames.translate(a.name(), spec.renames());
+                    translated.add(phys.equals(a.name()) ? a : a.withName(phys));
+                }
+                physical = List.copyOf(translated);
+            }
+            return new EffectiveFirstFileWinsRead(basePhysicalSchema, physical, spec, ReadConfigFingerprint.of(basePhysicalSchema, spec));
+        }
+        DeclaredSchemaResolver.Overlaid unified = DeclaredSchemaResolver.overlayNonStrict(basePhysicalSchema, declaredMapping, false);
+        DeclaredSchemaResolver.Overlaid perFile = DeclaredSchemaResolver.overlayNonStrict(basePhysicalSchema, declaredMapping, true);
+        List<Attribute> logical;
+        if (unified.absent().isEmpty()) {
+            logical = perFile.fileSchema();
+        } else {
+            ArrayList<Attribute> extended = new ArrayList<>(perFile.fileSchema());
+            extended.addAll(unified.absent());
+            logical = List.copyOf(extended);
+        }
+        DeclaredReadSpec spec = declaredReadSpecOf(declaredMapping);
+        if (bindsAbsentDeclaredColumnsByName(unified.absent().isEmpty() == false, sourceType)) {
+            spec = DeclaredReadSpec.of(spec.renames(), spec.dateFormats(), spec.declaredTypeColumns(), SchemaProvenance.DECLARED);
+        }
+        List<Attribute> physical = logical;
+        if (spec.renames().isEmpty() == false) {
+            List<Attribute> translated = new ArrayList<>(logical.size());
+            for (Attribute a : logical) {
+                String phys = PhysicalNames.translate(a.name(), spec.renames());
+                translated.add(phys.equals(a.name()) ? a : a.withName(phys));
+            }
+            physical = List.copyOf(translated);
+        }
+        return new EffectiveFirstFileWinsRead(logical, physical, spec, ReadConfigFingerprint.of(logical, spec));
+    }
+
+    @Nullable
+    private static String commonReadConfigOf(Map<StoragePath, SchemaReconciliation.FileSchemaInfo> schemaMap, DeclaredReadSpec spec) {
+        if (schemaMap == null || schemaMap.isEmpty()) {
+            return null;
+        }
+        ExternalSchema firstSchema = null;
+        String common = null;
+        for (SchemaReconciliation.FileSchemaInfo info : schemaMap.values()) {
+            if (info == null || info.fileSchema() == null) {
+                return null;
+            }
+            ExternalSchema schema = info.fileSchema();
+            if (schema == firstSchema) {
+                continue;
+            }
+            String rc = ReadConfigFingerprint.of(schema.attributes(), spec);
+            if (ReadConfigFingerprint.UNKNOWN.equals(rc)) {
+                return null;
+            }
+            if (common == null) {
+                firstSchema = schema;
+                common = rc;
+            } else if (common.equals(rc) == false) {
+                return null;
+            }
+        }
+        return common;
+    }
+
+    /**
+     * Synchronous cache-only fold for scan-derived text formats on {@code FIRST_FILE_WINS} {@code STATS_AGGREGATE}.
+     * Avoids dispatching non-anchor planning GETs: consults {@code schemaStore} then {@code statisticsStore} in
+     * memory, breaks on the first miss ({@code statistics_cache.misses <= 2}), and captures an execution-owned
+     * {@link ExternalSourceCacheService.DirectStatsSeed} when eligible.
+     */
+    private void resolveFirstFileWinsFromCacheOnly(
+        FileList listing,
+        ExternalSourceMetadata base,
+        String storageIdentity,
+        String secretIdentity,
+        Map<String, Object> config,
+        RunningFileStatsFold fold,
+        Map<StoragePath, Map<String, DataType>> inferredTypesOut,
+        Map<StoragePath, SourceStatistics> slimStatsOut,
+        EffectiveFirstFileWinsRead effectiveRead,
+        ExternalSourceCacheService.DirectStatsSeed[] seedHolder,
+        ActionListener<Map<String, Object>> statsListener
+    ) {
+        String boundReadConfig = effectiveRead.boundReadConfig();
+        boolean eligibleForSeed = listing.fileCount() > 1
+            && listing.fileCount() <= ExternalSourceCacheService.MAX_SEED_PATHS
+            && listing.isTruncated() == false
+            && listing.isInferenceAnchor() == false
+            && boundReadConfig != null
+            && boundReadConfig.isEmpty() == false
+            && ReadConfigFingerprint.UNKNOWN.equals(boundReadConfig) == false;
+        DatasetIdentity dataset = datasetIdentity(listing.path(0).objectName(), storageIdentity, secretIdentity, storageConfig(config));
+        List<Attribute> physicalSchema = effectiveRead.physicalPerFileSchema();
+        String[] baseNames = new String[physicalSchema.size()];
+        DataType[] baseTypes = new DataType[physicalSchema.size()];
+        for (int c = 0; c < physicalSchema.size(); c++) {
+            baseNames[c] = physicalSchema.get(c).name();
+            baseTypes[c] = physicalSchema.get(c).dataType();
+        }
+        for (int i = 0; i < listing.fileCount(); i++) {
+            StoragePath filePath = listing.path(i);
+            SchemaCacheKey schemaKey = SchemaCacheKey.build(
+                filePath.toString(),
+                listing.lastModifiedMillis(i),
+                listing.version(i),
+                dataset,
+                false
+            );
+            SchemaCacheEntry cached = cacheService.getSchemaIfPresent(schemaKey);
+            final SourceMetadata fileMeta;
+            if (cached != null) {
+                boolean answersRead = schemaRecordAnswersTheRead(cached, boundReadConfig);
+                String measuredUnder = answersRead ? readConfigStampOf(cached) : boundReadConfig;
+                Map<String, Object> statistics = cachedStatistics(schemaKey, cached, measuredUnder);
+                if (answersRead == false && (statistics == null || statistics.isEmpty())) {
+                    if (eligibleForSeed) {
+                        seedHolder[0] = buildDirectStatsSeed(listing, dataset, base, config, boundReadConfig);
+                    }
+                    statsListener.onResponse(null);
+                    return;
+                }
+                pendingMetadataWarnings.addAll(cached.warnings());
+                List<Attribute> cachedAttrs = cached.toAttributes();
+                if (cachedAttrs != null && cachedAttrs.isEmpty() == false) {
+                    inferredTypesOut.put(filePath, attributesToTypeMap(cachedAttrs));
+                }
+                List<Attribute> metaSchema = answersRead ? cachedAttrs : physicalSchema;
+                fileMeta = buildMetadataFromCache(cached, metaSchema, config, statistics, null);
+            } else {
+                Map<String, Object> statistics = boundReadConfig == null || boundReadConfig.isEmpty()
+                    ? null
+                    : cacheService.getStatistics(StatisticsKey.of(schemaKey, boundReadConfig));
+                if (statistics == null) {
+                    if (eligibleForSeed) {
+                        seedHolder[0] = buildDirectStatsSeed(listing, dataset, base, config, boundReadConfig);
+                    }
+                    statsListener.onResponse(null);
+                    return;
+                }
+                fileMeta = buildMetadataFromStatistics(base, physicalSchema, filePath, config, statistics, baseNames, baseTypes);
+            }
+            fold.accept(i, fileMeta);
+            if (fold.canStillProduceAnAggregate() == false) {
+                if (eligibleForSeed) {
+                    seedHolder[0] = buildDirectStatsSeed(listing, dataset, base, config, boundReadConfig);
+                }
+                statsListener.onResponse(null);
+                return;
+            }
+            SourceStatistics slim = SourceStatisticsSerializer.fromSource(RunningFileStatsFold.slim(fileMeta));
+            if (slim != null) {
+                slimStatsOut.put(filePath, slim);
+            }
+        }
+        Map<String, Object> aggregated = fold.finish();
+        if (eligibleForSeed && (aggregated == null || hasStatsForAllColumns(physicalSchema, aggregated) == false)) {
+            seedHolder[0] = buildDirectStatsSeed(listing, dataset, base, config, boundReadConfig);
+        }
+        statsListener.onResponse(aggregated);
+    }
+
+    private static SourceMetadata buildMetadataFromStatistics(
+        ExternalSourceMetadata base,
+        List<Attribute> effectivePhysicalSchema,
+        StoragePath filePath,
+        Map<String, Object> config,
+        Map<String, Object> statistics,
+        String[] baseNames,
+        DataType[] baseTypes
+    ) {
+        Map<String, Object> cleaned = stripStripeBookkeeping(statistics);
+        Map<String, Object> coerced = ExternalSourceCacheService.coerceColumnStatsToResolvedTypes(cleaned, baseNames, baseTypes, true);
+        return new SimpleSourceMetadata(effectivePhysicalSchema, base.sourceType(), filePath.toString(), null, null, coerced, config);
+    }
+
+    private static boolean hasStatsForAllColumns(List<Attribute> schema, Map<String, Object> aggregated) {
+        for (Attribute attr : schema) {
+            String col = attr.name();
+            if (aggregated.containsKey(SourceStatisticsSerializer.columnMinKey(col)) == false
+                && aggregated.containsKey(SourceStatisticsSerializer.columnMaxKey(col)) == false
+                && aggregated.containsKey(SourceStatisticsSerializer.columnValueCountKey(col)) == false
+                && aggregated.containsKey(SourceStatisticsSerializer.columnNullCountKey(col)) == false
+                && aggregated.containsKey(SourceStatisticsSerializer.columnSizeBytesKey(col)) == false
+                && aggregated.containsKey(SourceStatisticsSerializer.columnMinUnservableKey(col)) == false
+                && aggregated.containsKey(SourceStatisticsSerializer.columnMaxUnservableKey(col)) == false) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private ExternalSourceCacheService.DirectStatsSeed buildDirectStatsSeed(
+        FileList listing,
+        DatasetIdentity dataset,
+        ExternalSourceMetadata referenceMeta,
+        Map<String, Object> config,
+        String boundReadConfig
+    ) {
+        Map<String, Object> referenceMetadata = referenceMeta.sourceMetadata();
+        Object stamped = referenceMetadata != null ? referenceMetadata.get(ExternalStats.CONFIG_FINGERPRINT_KEY) : null;
+        String fingerprint = stamped instanceof String s ? s : formatConfigIdentity(listing.path(0).objectName(), storageConfig(config));
+        return new ExternalSourceCacheService.DirectStatsSeed(dataset, fingerprint, boundReadConfig, listing);
     }
 
     /**
@@ -1991,7 +2253,8 @@ public class ExternalSourceResolver {
         String secretIdentity,
         Map<String, Object> config,
         Map<StoragePath, Map<String, DataType>> inferredTypesByPath,
-        Map<StoragePath, SourceStatistics> slimStatsByPath
+        Map<StoragePath, SourceStatistics> slimStatsByPath,
+        @Nullable ExternalSourceCacheService.DirectStatsSeed directStatsSeed
     ) {
         // The schema's listing answers what the anchor is. The scan's file set answers which files get read, and is
         // what the per-file map below, the resolved source, and the partition columns come off - the two are the
@@ -2066,7 +2329,7 @@ public class ExternalSourceResolver {
             schemaMap = Map.of();
         }
 
-        return new ExternalSourceResolution.ResolvedSource(extMetadata, listing, schemaMap);
+        return new ExternalSourceResolution.ResolvedSource(extMetadata, listing, schemaMap, DeclaredReadSpec.NONE, directStatsSeed);
     }
 
     /**
@@ -2845,6 +3108,19 @@ public class ExternalSourceResolver {
         SourceMetadata referenceMeta,
         Map<String, Object> config
     ) {
+        return applyDatasetAggregate(pathToReadConfig, null, prefetch, aggregatedStats, listing, referenceMeta, config);
+    }
+
+    @Nullable
+    Map<String, Object> applyDatasetAggregate(
+        @Nullable Map<String, String> pathToReadConfig,
+        @Nullable String commonReadConfig,
+        DatasetAggregatePrefetch prefetch,
+        @Nullable Map<String, Object> aggregatedStats,
+        FileList listing,
+        SourceMetadata referenceMeta,
+        Map<String, Object> config
+    ) {
         DatasetAggregateKey datasetKey = prefetch.key();
         if (datasetKey == null) {
             return aggregatedStats;
@@ -2880,6 +3156,9 @@ public class ExternalSourceResolver {
         // (both only on the needed path — healthy warm resolves never reach here), so hits/(hits+misses)
         // is a real fallback hit rate.
         cacheService.recordDatasetAggregateMiss();
+        if (listing.fileCount() > ExternalSourceCacheService.MAX_SEED_PATHS) {
+            return null;
+        }
         Map<String, Long> pathToMtime = new HashMap<>(listing.fileCount());
         for (int i = 0; i < listing.fileCount(); i++) {
             pathToMtime.put(listing.path(i).toString(), listing.lastModifiedMillis(i));
@@ -2896,6 +3175,7 @@ public class ExternalSourceResolver {
             listing.fileCount(),
             fingerprint,
             pathToReadConfig,
+            commonReadConfig,
             referenceMeta.sourceType(),
             listing.originalPattern()
         );
@@ -6254,7 +6534,13 @@ public class ExternalSourceResolver {
                 return inferred.config();
             }
         };
-        return new ExternalSourceResolution.ResolvedSource(overlaidMetadata, resolved.fileList(), overlaidSchemaMap);
+        return new ExternalSourceResolution.ResolvedSource(
+            overlaidMetadata,
+            resolved.fileList(),
+            overlaidSchemaMap,
+            resolved.declaredReadSpec(),
+            resolved.directStatsSeed()
+        );
     }
 
     private SourceMetadata cachedResolveSingleSource(

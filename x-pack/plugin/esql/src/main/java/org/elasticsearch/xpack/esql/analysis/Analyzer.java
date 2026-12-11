@@ -1152,7 +1152,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 plan.datasetName(),
                 bindResult.unresolvedMetadata(),
                 resolvedSource.declaredReadSpec()
-            );
+            ).withDirectStatsSeed(resolvedSource.directStatsSeed());
             return relation;
         }
 

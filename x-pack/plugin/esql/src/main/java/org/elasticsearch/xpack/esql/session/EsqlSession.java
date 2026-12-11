@@ -1418,6 +1418,7 @@ public class EsqlSession {
             executeSubPlan(
                 completionInfoAccumulator,
                 new HashMap<>(),
+                new ArrayList<>(),
                 subPlan,
                 configuration,
                 foldContext,
@@ -1453,8 +1454,10 @@ public class EsqlSession {
                 null,
                 listener.delegateFailureAndWrap((next, result) -> {
                     Map<String, PinnedColumns> pinnedReads = new HashMap<>();
+                    List<ExternalSourceCacheService.DirectStatsSeed> directStatsSeeds = new ArrayList<>();
                     collectPinnedReads(optimizedPlan, pinnedReads);
-                    reconcileCapturedSourceStats(result.completionInfo(), pinnedReads);
+                    collectDirectStatsSeeds(optimizedPlan, directStatsSeeds);
+                    reconcileCapturedSourceStats(result.completionInfo(), pinnedReads, directStatsSeeds);
                     next.onResponse(result);
                 })
             );
@@ -1488,6 +1491,15 @@ public class EsqlSession {
             }
             boolean dropRowCount = externalSourceResolver.resolvesToSkipRow(relation.sourceType(), relation.metadata().config());
             collectPinnedReads(relation, dropRowCount, into);
+        });
+    }
+
+    private static void collectDirectStatsSeeds(LogicalPlan plan, List<ExternalSourceCacheService.DirectStatsSeed> into) {
+        plan.forEachDown(ExternalRelation.class, relation -> {
+            ExternalSourceCacheService.DirectStatsSeed seed = relation.directStatsSeed();
+            if (seed != null) {
+                into.add(seed);
+            }
         });
     }
 
@@ -1555,7 +1567,11 @@ public class EsqlSession {
      * wider read's {@code value_count}/extrema would pollute the value the narrow read serves. This is the commit-side
      * sibling of the serve-side {@code overlayPinnedColumnsOnStats}.
      */
-    private void reconcileCapturedSourceStats(DriverCompletionInfo info, Map<String, PinnedColumns> pinnedReads) {
+    private void reconcileCapturedSourceStats(
+        DriverCompletionInfo info,
+        Map<String, PinnedColumns> pinnedReads,
+        List<ExternalSourceCacheService.DirectStatsSeed> directStatsSeeds
+    ) {
         if (info == null) {
             return;
         }
@@ -1567,7 +1583,7 @@ public class EsqlSession {
         if (cache == null) {
             return;
         }
-        cache.reconcileSourceStatsFromContributions(stripPinnedContributions(captured, pinnedReads));
+        cache.reconcileSourceStatsFromContributions(stripPinnedContributions(captured, pinnedReads), captured, directStatsSeeds);
     }
 
     /**
@@ -1733,6 +1749,7 @@ public class EsqlSession {
     private void executeSubPlan(
         DriverCompletionInfo.Accumulator completionInfoAccumulator,
         Map<String, PinnedColumns> pinnedReads,
+        List<ExternalSourceCacheService.DirectStatsSeed> directStatsSeeds,
         SubPlanAndCallback subPlan,
         Configuration configuration,
         FoldContext foldContext,
@@ -1790,6 +1807,7 @@ public class EsqlSession {
                     // Pins for this subplan are only consumed at the final reconcile. Collect after
                     // execution so they are not live through this subplan's discovery.
                     collectPinnedReads(subPlan.subPlan, pinnedReads);
+                    collectDirectStatsSeeds(subPlan.subPlan, directStatsSeeds);
 
                     // look for the next inlinejoin plan
                     var newSubPlan = firstSubPlan(subPlans, configuration, approximation);
@@ -1823,7 +1841,8 @@ public class EsqlSession {
                                 completionInfoAccumulator.accumulate(finalResult.completionInfo().withPhase(MAIN_PHASE, "main"));
                                 DriverCompletionInfo merged = completionInfoAccumulator.finish();
                                 collectPinnedReads(newMainPlan, pinnedReads);
-                                reconcileCapturedSourceStats(merged, pinnedReads);
+                                collectDirectStatsSeeds(newMainPlan, directStatsSeeds);
+                                reconcileCapturedSourceStats(merged, pinnedReads, directStatsSeeds);
                                 EsqlCCSUtils.finalizeSubPlanOnlyRemoteClusters(executionInfo);
                                 finalListener.onResponse(
                                     new Result(finalResult.schema(), finalResult.pages(), null, configuration, merged, executionInfo, null)
@@ -1834,6 +1853,7 @@ public class EsqlSession {
                         executeSubPlan(
                             completionInfoAccumulator,
                             pinnedReads,
+                            directStatsSeeds,
                             newSubPlan,
                             configuration,
                             foldContext,

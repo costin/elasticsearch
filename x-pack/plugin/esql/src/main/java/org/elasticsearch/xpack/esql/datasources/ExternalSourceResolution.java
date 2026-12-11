@@ -6,9 +6,11 @@
  */
 package org.elasticsearch.xpack.esql.datasources;
 
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.analysis.Analyzer;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
+import org.elasticsearch.xpack.esql.datasources.cache.ExternalSourceCacheService;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 
@@ -42,7 +44,8 @@ public record ExternalSourceResolution(Map<ExternalSourceSpec, ResolvedSource> r
         FileList fileList,
         Map<StoragePath, SchemaReconciliation.FileSchemaInfo> schemaMap,
         DeclaredReadSpec declaredReadSpec,
-        List<Attribute> attributes
+        List<Attribute> attributes,
+        @Nullable ExternalSourceCacheService.DirectStatsSeed directStatsSeed
     ) {
         /** Compact overload defaulting {@link #declaredReadSpec} to {@link DeclaredReadSpec#NONE}. */
         public ResolvedSource(
@@ -68,13 +71,30 @@ public record ExternalSourceResolution(Map<ExternalSourceSpec, ResolvedSource> r
                 fileList,
                 schemaMap,
                 declaredReadSpec,
-                Analyzer.datasetFieldsAsAttributes(Source.EMPTY, ExternalSchema.fieldsOf(metadata.schema()))
+                Analyzer.datasetFieldsAsAttributes(Source.EMPTY, ExternalSchema.fieldsOf(metadata.schema())),
+                null
             );
+        }
+
+        /** Compact overload defaulting {@link #directStatsSeed} to {@code null}. */
+        public ResolvedSource(
+            ExternalSourceMetadata metadata,
+            FileList fileList,
+            Map<StoragePath, SchemaReconciliation.FileSchemaInfo> schemaMap,
+            DeclaredReadSpec declaredReadSpec,
+            List<Attribute> attributes
+        ) {
+            this(metadata, fileList, schemaMap, declaredReadSpec, attributes, null);
         }
 
         /** Returns a copy carrying the given declared read-instructions. */
         public ResolvedSource withDeclaredReadSpec(DeclaredReadSpec spec) {
-            return new ResolvedSource(metadata, fileList, schemaMap, spec, attributes);
+            return new ResolvedSource(metadata, fileList, schemaMap, spec, attributes, directStatsSeed);
+        }
+
+        /** Returns a copy carrying the given coordinator-only direct stats seed descriptor. */
+        public ResolvedSource withDirectStatsSeed(@Nullable ExternalSourceCacheService.DirectStatsSeed seed) {
+            return new ResolvedSource(metadata, fileList, schemaMap, declaredReadSpec, attributes, seed);
         }
     }
 

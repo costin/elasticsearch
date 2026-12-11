@@ -23,6 +23,7 @@ import org.elasticsearch.xpack.esql.datasources.ExternalSchema;
 import org.elasticsearch.xpack.esql.datasources.ListingContinuation;
 import org.elasticsearch.xpack.esql.datasources.SchemaReconciliation;
 import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
+import org.elasticsearch.xpack.esql.datasources.cache.ExternalSourceCacheService;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.SimpleSourceMetadata;
@@ -121,6 +122,12 @@ public class ExternalRelation extends LeafPlan implements ExecutesOn.Coordinator
      * and still true after writeTo dropped the object.
      */
     private final boolean pagedListing;
+    /**
+     * Coordinator-only execution provenance for scan-time {@code statisticsStore} seeding. Omitted from
+     * {@link #writeTo} and {@link #readFrom} so data nodes never see it.
+     */
+    @Nullable
+    private final ExternalSourceCacheService.DirectStatsSeed directStatsSeed;
 
     public ExternalRelation(
         Source source,
@@ -182,7 +189,8 @@ public class ExternalRelation extends LeafPlan implements ExecutesOn.Coordinator
             metadataFields,
             declaredReadSpec,
             listingContinuation,
-            listingContinuation != null
+            listingContinuation != null,
+            null
         );
     }
 
@@ -197,7 +205,8 @@ public class ExternalRelation extends LeafPlan implements ExecutesOn.Coordinator
         List<? extends NamedExpression> metadataFields,
         DeclaredReadSpec declaredReadSpec,
         @Nullable ListingContinuation listingContinuation,
-        boolean pagedListing
+        boolean pagedListing,
+        @Nullable ExternalSourceCacheService.DirectStatsSeed directStatsSeed
     ) {
         super(source);
         if (sourcePath == null) {
@@ -219,6 +228,7 @@ public class ExternalRelation extends LeafPlan implements ExecutesOn.Coordinator
         this.declaredReadSpec = declaredReadSpec != null ? declaredReadSpec : DeclaredReadSpec.NONE;
         this.listingContinuation = listingContinuation;
         this.pagedListing = pagedListing || listingContinuation != null;
+        this.directStatsSeed = directStatsSeed;
     }
 
     private static ExternalRelation readFrom(StreamInput in) throws IOException {
@@ -332,7 +342,7 @@ public class ExternalRelation extends LeafPlan implements ExecutesOn.Coordinator
                 ds,
                 mfields,
                 spec
-            ).withListingContinuation(listingContinuation),
+            ).withListingContinuation(listingContinuation).withDirectStatsSeed(directStatsSeed),
             sourcePath,
             metadata,
             output,
@@ -490,7 +500,8 @@ public class ExternalRelation extends LeafPlan implements ExecutesOn.Coordinator
             && Objects.equals(metadataFields, other.metadataFields)
             && Objects.equals(declaredReadSpec, other.declaredReadSpec)
             && listingContinuation == other.listingContinuation
-            && pagedListing == other.pagedListing;
+            && pagedListing == other.pagedListing
+            && Objects.equals(directStatsSeed, other.directStatsSeed);
     }
 
     @Override
@@ -533,6 +544,31 @@ public class ExternalRelation extends LeafPlan implements ExecutesOn.Coordinator
         return pagedListing;
     }
 
+    @Nullable
+    public ExternalSourceCacheService.DirectStatsSeed directStatsSeed() {
+        return directStatsSeed;
+    }
+
+    public ExternalRelation withDirectStatsSeed(@Nullable ExternalSourceCacheService.DirectStatsSeed newDirectStatsSeed) {
+        if (Objects.equals(directStatsSeed, newDirectStatsSeed)) {
+            return this;
+        }
+        return new ExternalRelation(
+            source(),
+            sourcePath,
+            metadata,
+            output,
+            fileList,
+            schemaMap,
+            datasetName,
+            metadataFields,
+            declaredReadSpec,
+            listingContinuation,
+            pagedListing,
+            newDirectStatsSeed
+        );
+    }
+
     /**
      * Returns a copy with the serialized paged-listing flag. Does not clear an existing flag.
      */
@@ -551,7 +587,8 @@ public class ExternalRelation extends LeafPlan implements ExecutesOn.Coordinator
             metadataFields,
             declaredReadSpec,
             listingContinuation,
-            pagedListing || newPagedListing
+            pagedListing || newPagedListing,
+            directStatsSeed
         );
     }
 
@@ -567,7 +604,8 @@ public class ExternalRelation extends LeafPlan implements ExecutesOn.Coordinator
             metadataFields,
             declaredReadSpec,
             newListingContinuation,
-            pagedListing || newListingContinuation != null
+            pagedListing || newListingContinuation != null,
+            directStatsSeed
         );
     }
 
@@ -583,7 +621,8 @@ public class ExternalRelation extends LeafPlan implements ExecutesOn.Coordinator
             metadataFields,
             declaredReadSpec,
             listingContinuation,
-            pagedListing
+            pagedListing,
+            directStatsSeed
         );
     }
 
@@ -604,7 +643,8 @@ public class ExternalRelation extends LeafPlan implements ExecutesOn.Coordinator
             metadataFields,
             declaredReadSpec,
             listingContinuation,
-            pagedListing
+            pagedListing,
+            newFileList == fileList ? directStatsSeed : null
         );
     }
 
@@ -625,7 +665,8 @@ public class ExternalRelation extends LeafPlan implements ExecutesOn.Coordinator
             metadataFields,
             declaredReadSpec,
             listingContinuation,
-            pagedListing
+            pagedListing,
+            directStatsSeed
         );
     }
 }

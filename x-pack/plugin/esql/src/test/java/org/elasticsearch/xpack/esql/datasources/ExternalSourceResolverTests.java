@@ -63,6 +63,7 @@ import org.elasticsearch.xpack.esql.datasources.cache.ListingCacheKey;
 import org.elasticsearch.xpack.esql.datasources.cache.ReadConfigFingerprint;
 import org.elasticsearch.xpack.esql.datasources.cache.SchemaCacheEntry;
 import org.elasticsearch.xpack.esql.datasources.cache.SchemaCacheKey;
+import org.elasticsearch.xpack.esql.datasources.cache.StatisticsKey;
 import org.elasticsearch.xpack.esql.datasources.cache.TestDatasetIdentities;
 import org.elasticsearch.xpack.esql.datasources.glob.ExclusionConfig;
 import org.elasticsearch.xpack.esql.datasources.glob.FileOrderConfig;
@@ -3849,15 +3850,19 @@ public class ExternalSourceResolverTests extends ESTestCase {
             .build();
         try (ExternalSourceCacheService cacheService = new ExternalSourceCacheService(refusing)) {
             assertEquals(0L, cacheService.usageStats().get("schema_fan_out.refused"));
-            String glob = "s3://bucket/nd/*.ndjson";
-            String a = "s3://bucket/nd/a.ndjson", b = "s3://bucket/nd/b.ndjson", c = "s3://bucket/nd/c.ndjson";
+            String glob = "s3://bucket/parq/*.parquet";
+            String a = "s3://bucket/parq/a.parquet", b = "s3://bucket/parq/b.parquet", c = "s3://bucket/parq/c.parquet";
             List<Attribute> schema = List.of(attr("x", DataType.LONG));
             Map<String, List<Attribute>> schemas = Map.of(a, schema, b, schema, c, schema);
             StubStorageProvider provider = new StubStorageProvider(
-                Map.of("s3://bucket/nd/", List.of(entry(a, 100), entry(b, 200), entry(c, 300))),
+                Map.of("s3://bucket/parq/", List.of(entry(a, 100), entry(b, 200), entry(c, 300))),
                 schemas
             );
-            ExternalSourceResolver resolver = ndjsonPromiseResolver(provider, schemas, Map.of(), cacheService, null);
+            ExternalSourceResolver resolver = createResolverWithReader(
+                provider,
+                new StubFormatReaderWithStats(schemas, Map.of()),
+                cacheService
+            );
             PlainActionFuture<ExternalSourceResolution> future = new PlainActionFuture<>();
             resolvePaths(
                 resolver,
@@ -3980,7 +3985,7 @@ public class ExternalSourceResolverTests extends ESTestCase {
             );
             assertNotNull(soleResolvedSource(future.actionGet(30, TimeUnit.SECONDS), glob));
             assertEquals("over-budget text gather must stop at the anchor read without dispatching a wave", 1, totalReads.get());
-            assertEquals(1L, cacheService.usageStats().get("schema_fan_out.refused"));
+            assertEquals(0L, cacheService.usageStats().get("schema_fan_out.refused"));
         } finally {
             waveGate.countDown();
             readPool.shutdownNow();
@@ -4067,7 +4072,8 @@ public class ExternalSourceResolverTests extends ESTestCase {
      * count (or differs from the query's bound read configuration, e.g. a non-strict declared {@code date} format on
      * an already-inferred date column), slot 0 must resolve its statistics from the bound read address so global
      * {@code MIN}/{@code MAX} and {@code COUNT} are preserved with zero remote reads; and conversely, own-read
-     * statistics must not leak when the bound read is cold.
+     * statistics must not leak when the bound read is cold. Uses execution-owned {@link ExternalSourceCacheService.DirectStatsSeed}
+     * provenance for each read configuration.
      */
     public void testWarmCsvMinQueryFoldsFromHarvestedPerFileStatsWithZeroGets() throws Exception {
         String glob = "s3://bucket/warm/*.csv";
@@ -4096,12 +4102,13 @@ public class ExternalSourceResolverTests extends ESTestCase {
             PlainActionFuture<ExternalSourceResolution> coldFuture = new PlainActionFuture<>();
             resolvePaths(resolver, List.of(glob), Map.of(glob, new HashMap<>(config)), null, null, Set.of(glob), coldFuture);
             ExternalSourceResolution.ResolvedSource cold = soleResolvedSource(coldFuture.actionGet(), glob);
-            assertEquals(3, metadataReads.get());
+            assertEquals(1, metadataReads.get());
 
-            Object fingerprint = cold.metadata().sourceMetadata().get(ExternalStats.CONFIG_FINGERPRINT_KEY);
+            String fingerprint = cold.metadata().sourceMetadata().get(ExternalStats.CONFIG_FINGERPRINT_KEY) instanceof String s ? s : "";
             // Reconcile f0/f1/f2 on ownReadConfig and verify cold-bound isolation first: ownReadConfig stats must not
             // satisfy boundReadConfig.
-            cacheService.reconcileSourceStatsFromContributions(
+            reconcileWithSeed(
+                cacheService,
                 Map.of(
                     f0,
                     List.of(csvColStatsContribution(fingerprint, ownReadConfig, 10L, 100L, 200L)),
@@ -4109,7 +4116,8 @@ public class ExternalSourceResolverTests extends ESTestCase {
                     List.of(csvColStatsContribution(fingerprint, ownReadConfig, 20L, 100L, 200L)),
                     f2,
                     List.of(csvColStatsContribution(fingerprint, ownReadConfig, 30L, 100L, 200L))
-                )
+                ),
+                cold
             );
             metadataReads.set(0);
             PlainActionFuture<ExternalSourceResolution> coldBoundFuture = new PlainActionFuture<>();
@@ -4125,15 +4133,21 @@ public class ExternalSourceResolverTests extends ESTestCase {
             ExternalSourceResolution.ResolvedSource coldBound = soleResolvedSource(coldBoundFuture.actionGet(), glob);
             assertEquals(boundSpec, coldBound.declaredReadSpec());
             assertEquals("bound resolve must serve schema from cache without GETs", 0, metadataReads.get());
-            assertEquals(Boolean.TRUE, coldBound.metadata().sourceMetadata().get(SourceStatisticsSerializer.STATS_PARTIAL));
             assertNull(
-                "own-read stats must not satisfy a different bound read",
-                SplitStats.resolveEffectiveStats(List.of(), coldBound.metadata().sourceMetadata())
+                "own-read column stats must not satisfy a different bound read",
+                coldBound.metadata().sourceMetadata().get(SourceStatisticsSerializer.columnMinKey("x"))
             );
+            assertNull(
+                "own-read column stats must not satisfy a different bound read",
+                coldBound.metadata().sourceMetadata().get(SourceStatisticsSerializer.columnMaxKey("x"))
+            );
+            assertNotNull("cold bound miss must prepare DirectStatsSeed for boundReadConfig", coldBound.directStatsSeed());
+            assertEquals(boundReadConfig, coldBound.directStatsSeed().boundReadConfig());
 
             // Now reconcile boundReadConfig across all 3 files while f0's own address keeps stale [100..200] stats,
             // so any slot-0 own-read leak corrupts or drops the bound fold.
-            cacheService.reconcileSourceStatsFromContributions(
+            reconcileWithSeed(
+                cacheService,
                 Map.of(
                     f0,
                     List.of(csvColStatsContribution(fingerprint, boundReadConfig, 10L, 10L, 20L)),
@@ -4141,7 +4155,8 @@ public class ExternalSourceResolverTests extends ESTestCase {
                     List.of(csvColStatsContribution(fingerprint, boundReadConfig, 20L, 5L, 30L)),
                     f2,
                     List.of(csvColStatsContribution(fingerprint, boundReadConfig, 30L, 15L, 25L))
-                )
+                ),
+                coldBound
             );
 
             metadataReads.set(0);
@@ -4301,10 +4316,843 @@ public class ExternalSourceResolverTests extends ESTestCase {
         }
     }
 
+    private static ExternalSourceResolution.ResolvedSource resolveFfw(
+        ExternalSourceResolver resolver,
+        String glob,
+        Map<String, Object> config,
+        @Nullable Map<String, DatasetMapping> declaredMappings
+    ) {
+        PlainActionFuture<ExternalSourceResolution> future = new PlainActionFuture<>();
+        resolvePaths(resolver, List.of(glob), Map.of(glob, new HashMap<>(config)), null, declaredMappings, Set.of(glob), future);
+        return soleResolvedSource(future.actionGet(), glob);
+    }
+
+    private static void reconcileWithSeed(
+        ExternalSourceCacheService cacheService,
+        Map<String, List<Map<String, Object>>> contributions,
+        ExternalSourceResolution.ResolvedSource resolved
+    ) {
+        List<ExternalSourceCacheService.DirectStatsSeed> seeds = resolved.directStatsSeed() != null
+            ? List.of(resolved.directStatsSeed())
+            : List.of();
+        cacheService.reconcileSourceStatsFromContributions(contributions, contributions, seeds);
+    }
+
+    /**
+     * R2 Test 1: Below-budget cold CSV {@code FIRST_FILE_WINS} with {@code requiresStats} reads only the anchor
+     * (1 GET instead of N) and breaks on the first {@code statisticsStore} miss ({@code statistics_cache.misses <= 2}).
+     */
+    public void testColdCsvStatsFirstFileWinsBelowBudgetReadsOnlyAnchor() throws Exception {
+        int fileCount = 20;
+        String glob = "s3://bucket/r2cold/*.csv";
+        List<Attribute> schema = List.of(attr("x", DataType.LONG));
+        Map<String, List<Attribute>> schemas = new HashMap<>();
+        List<StorageEntry> listing = new ArrayList<>(fileCount);
+        for (int i = 0; i < fileCount; i++) {
+            String path = String.format(Locale.ROOT, "s3://bucket/r2cold/f%02d.csv", i);
+            schemas.put(path, schema);
+            listing.add(entry(path, 100 + i));
+        }
+        StubStorageProvider provider = new StubStorageProvider(Map.of("s3://bucket/r2cold/", listing), schemas);
+        AtomicInteger metadataReads = new AtomicInteger();
+        try (ExternalSourceCacheService cacheService = new ExternalSourceCacheService(cacheEnabledSettings())) {
+            ExternalSourceResolver resolver = csvPromiseResolver(provider, schemas, Map.of(), cacheService, metadataReads);
+            ExternalSourceResolution.ResolvedSource resolved = resolveFfw(
+                resolver,
+                glob,
+                configFor(FormatReader.SchemaResolution.FIRST_FILE_WINS),
+                null
+            );
+            assertEquals("below-budget cold CSV FIRST_FILE_WINS must read only the anchor", 1, metadataReads.get());
+            assertEquals(Boolean.TRUE, resolved.metadata().sourceMetadata().get(SourceStatisticsSerializer.STATS_PARTIAL));
+            assertNotNull("eligible cold resolve must carry DirectStatsSeed", resolved.directStatsSeed());
+            long statMisses = ((Number) cacheService.usageStats().get("statistics_cache.misses")).longValue();
+            assertThat("Hook 1 must break on the first statistics miss", statMisses, lessThanOrEqualTo(2L));
+        }
+    }
+
+    /**
+     * R2 Test 3: Seeding {@code statisticsStore} is decoupled from {@code PendingDatasetAggregate}. Once a warm
+     * {@code COUNT(*)} hits {@code datasetAggregateStore} (causing {@code applyDatasetAggregate} to return early
+     * without registering a dataset promise), a subsequent cold {@code MIN(x)} still carries a
+     * {@code DirectStatsSeed} so the next {@code MIN(x)} folds exact global {@code MIN}/{@code MAX} with 0 GETs.
+     */
+    public void testWarmMinMaxSeedsEvenAfterWarmCountHit() throws Exception {
+        String glob = "s3://bucket/r2c2/*.csv";
+        String f0 = "s3://bucket/r2c2/f0.csv";
+        String f1 = "s3://bucket/r2c2/f1.csv";
+        String f2 = "s3://bucket/r2c2/f2.csv";
+        List<Attribute> schema = List.of(attr("x", DataType.LONG));
+        Map<String, List<Attribute>> schemas = Map.of(f0, schema, f1, schema, f2, schema);
+        List<StorageEntry> listing = List.of(entry(f0, 100), entry(f1, 200), entry(f2, 300));
+        StubStorageProvider provider = new StubStorageProvider(Map.of("s3://bucket/r2c2/", listing), schemas);
+        AtomicInteger metadataReads = new AtomicInteger();
+        try (ExternalSourceCacheService cacheService = new ExternalSourceCacheService(cacheEnabledSettings())) {
+            ExternalSourceResolver resolver = csvPromiseResolver(provider, schemas, Map.of(), cacheService, metadataReads);
+            Map<String, Object> config = configFor(FormatReader.SchemaResolution.FIRST_FILE_WINS);
+
+            // 1. Cold COUNT(*): 1 anchor GET, registers PendingDatasetAggregate.
+            ExternalSourceResolution.ResolvedSource countCold = resolveFfw(resolver, glob, config, null);
+            assertEquals(1, metadataReads.get());
+
+            String fp = countCold.metadata().sourceMetadata().get(ExternalStats.CONFIG_FINGERPRINT_KEY) instanceof String s ? s : "";
+            String readConfig = ReadConfigFingerprint.of(schema, DeclaredReadSpec.NONE);
+            // Reconcile COUNT(*)-only (row_count without column min/max) -> fulfills datasetAggregateStore and removes promise.
+            reconcileWithSeed(
+                cacheService,
+                Map.of(
+                    f0,
+                    List.of(promiseContribution(fp, readConfig, 10L)),
+                    f1,
+                    List.of(promiseContribution(fp, readConfig, 20L)),
+                    f2,
+                    List.of(promiseContribution(fp, readConfig, 30L))
+                ),
+                countCold
+            );
+
+            // 2. Warm COUNT(*): 0 GETs, hits datasetAggregateStore.
+            metadataReads.set(0);
+            ExternalSourceResolution.ResolvedSource countWarm = resolveFfw(resolver, glob, config, null);
+            assertEquals(0, metadataReads.get());
+            assertEquals(60L, countWarm.metadata().sourceMetadata().get(SourceStatisticsSerializer.STATS_ROW_COUNT));
+
+            // 3. Cold MIN(x) after warm COUNT(*): datasetPrefetch hits, Hook 1 misses -> still carries DirectStatsSeed.
+            metadataReads.set(0);
+            ExternalSourceResolution.ResolvedSource minCold = resolveFfw(resolver, glob, config, null);
+            assertNotNull(minCold);
+            assertEquals(0, metadataReads.get());
+
+            reconcileWithSeed(
+                cacheService,
+                Map.of(
+                    f0,
+                    List.of(csvColStatsContribution(fp, readConfig, 10L, 10L, 20L)),
+                    f1,
+                    List.of(csvColStatsContribution(fp, readConfig, 20L, 5L, 30L)),
+                    f2,
+                    List.of(csvColStatsContribution(fp, readConfig, 30L, 15L, 25L))
+                ),
+                minCold
+            );
+
+            // 4. Warm MIN(x): 0 GETs, folds exact MIN/MAX from directly seeded statisticsStore.
+            metadataReads.set(0);
+            ExternalSourceResolution.ResolvedSource minWarm = resolveFfw(resolver, glob, config, null);
+            assertEquals(0, metadataReads.get());
+            assertEquals(5L, minWarm.metadata().sourceMetadata().get(SourceStatisticsSerializer.columnMinKey("x")));
+            assertEquals(30L, minWarm.metadata().sourceMetadata().get(SourceStatisticsSerializer.columnMaxKey("x")));
+            assertEquals(60L, minWarm.metadata().sourceMetadata().get(SourceStatisticsSerializer.STATS_ROW_COUNT));
+        }
+    }
+
+    /**
+     * R2 Test 4: A {@code statisticsStore} seed produced under {@code error_mode = null_field} must never serve a
+     * warm {@code skip_row} or {@code fail_fast} query over the same files and schema.
+     */
+    public void testErrorModeIsolationNullFieldSeedDoesNotServeSkipRowOrFailFast() throws Exception {
+        String glob = "s3://bucket/r2err/*.csv";
+        String f0 = "s3://bucket/r2err/f0.csv";
+        String f1 = "s3://bucket/r2err/f1.csv";
+        String f2 = "s3://bucket/r2err/f2.csv";
+        List<Attribute> schema = List.of(attr("x", DataType.LONG));
+        Map<String, List<Attribute>> schemas = Map.of(f0, schema, f1, schema, f2, schema);
+        List<StorageEntry> listing = List.of(entry(f0, 100), entry(f1, 200), entry(f2, 300));
+        StubStorageProvider provider = new StubStorageProvider(Map.of("s3://bucket/r2err/", listing), schemas);
+        AtomicInteger metadataReads = new AtomicInteger();
+        try (ExternalSourceCacheService cacheService = new ExternalSourceCacheService(cacheEnabledSettings())) {
+            ExternalSourceResolver resolver = csvPromiseResolver(provider, schemas, Map.of(), cacheService, metadataReads);
+            Map<String, Object> nullFieldConfig = new HashMap<>(configFor(FormatReader.SchemaResolution.FIRST_FILE_WINS));
+            nullFieldConfig.put(ErrorPolicy.CONFIG_ERROR_MODE, "null_field");
+
+            ExternalSourceResolution.ResolvedSource cold = resolveFfw(resolver, glob, nullFieldConfig, null);
+            assertEquals(1, metadataReads.get());
+
+            String fp = cold.metadata().sourceMetadata().get(ExternalStats.CONFIG_FINGERPRINT_KEY) instanceof String s ? s : "";
+            String readConfig = ReadConfigFingerprint.of(schema, DeclaredReadSpec.NONE);
+            reconcileWithSeed(
+                cacheService,
+                Map.of(
+                    f0,
+                    List.of(csvColStatsContribution(fp, readConfig, 10L, 5L, 50L)),
+                    f1,
+                    List.of(csvColStatsContribution(fp, readConfig, 20L, 1L, 40L)),
+                    f2,
+                    List.of(csvColStatsContribution(fp, readConfig, 30L, 10L, 60L))
+                ),
+                cold
+            );
+
+            // Warm under null_field serves MIN/MAX with 0 GETs.
+            metadataReads.set(0);
+            ExternalSourceResolution.ResolvedSource warmNull = resolveFfw(resolver, glob, nullFieldConfig, null);
+            assertEquals(0, metadataReads.get());
+            assertEquals(1L, warmNull.metadata().sourceMetadata().get(SourceStatisticsSerializer.columnMinKey("x")));
+            assertEquals(60L, warmNull.metadata().sourceMetadata().get(SourceStatisticsSerializer.columnMaxKey("x")));
+
+            // Warm under skip_row and fail_fast must miss null_field's statisticsStore seeds.
+            for (String otherMode : List.of("skip_row", "fail_fast")) {
+                Map<String, Object> otherConfig = new HashMap<>(configFor(FormatReader.SchemaResolution.FIRST_FILE_WINS));
+                otherConfig.put(ErrorPolicy.CONFIG_ERROR_MODE, otherMode);
+                ExternalSourceResolution.ResolvedSource other = resolveFfw(resolver, glob, otherConfig, null);
+                assertNull(
+                    otherMode + " must not serve null_field's MIN",
+                    other.metadata().sourceMetadata().get(SourceStatisticsSerializer.columnMinKey("x"))
+                );
+                assertNull(
+                    otherMode + " must not serve null_field's MAX",
+                    other.metadata().sourceMetadata().get(SourceStatisticsSerializer.columnMaxKey("x"))
+                );
+                assertEquals(Boolean.TRUE, other.metadata().sourceMetadata().get(SourceStatisticsSerializer.STATS_PARTIAL));
+            }
+        }
+    }
+
+    /**
+     * R2 Test 5: Direct scan-time seeding writes only to {@code statisticsStore}; it must never insert a fake
+     * {@link SchemaCacheEntry} for non-anchor files, so a subsequent {@code UNION_BY_NAME} resolve reads each
+     * non-anchor file's own schema instead of inheriting the anchor's.
+     */
+    public void testDirectStatsSeedDoesNotPolluteUnionByNameSchemaStore() throws Exception {
+        String glob = "s3://bucket/r2union/*.csv";
+        String f0 = "s3://bucket/r2union/f0.csv";
+        String f1 = "s3://bucket/r2union/f1.csv";
+        String f2 = "s3://bucket/r2union/f2.csv";
+        List<Attribute> s0 = List.of(attr("x", DataType.LONG));
+        List<Attribute> s1 = List.of(attr("x", DataType.LONG), attr("y", DataType.KEYWORD));
+        List<Attribute> s2 = List.of(attr("x", DataType.LONG), attr("z", DataType.DOUBLE));
+        Map<String, List<Attribute>> schemas = Map.of(f0, s0, f1, s1, f2, s2);
+        List<StorageEntry> listing = List.of(entry(f0, 100), entry(f1, 200), entry(f2, 300));
+        StubStorageProvider provider = new StubStorageProvider(Map.of("s3://bucket/r2union/", listing), schemas);
+        AtomicInteger metadataReads = new AtomicInteger();
+        try (ExternalSourceCacheService cacheService = new ExternalSourceCacheService(cacheEnabledSettings())) {
+            ExternalSourceResolver resolver = csvPromiseResolver(provider, schemas, Map.of(), cacheService, metadataReads);
+            Map<String, Object> ffwConfig = configFor(FormatReader.SchemaResolution.FIRST_FILE_WINS);
+            ExternalSourceResolution.ResolvedSource ffw = resolveFfw(resolver, glob, ffwConfig, null);
+            assertEquals(1, metadataReads.get());
+
+            String fp = ffw.metadata().sourceMetadata().get(ExternalStats.CONFIG_FINGERPRINT_KEY) instanceof String s ? s : "";
+            String readConfig = ReadConfigFingerprint.of(s0, DeclaredReadSpec.NONE);
+            reconcileWithSeed(
+                cacheService,
+                Map.of(
+                    f0,
+                    List.of(csvColStatsContribution(fp, readConfig, 10L, 1L, 10L)),
+                    f1,
+                    List.of(csvColStatsContribution(fp, readConfig, 20L, 2L, 20L)),
+                    f2,
+                    List.of(csvColStatsContribution(fp, readConfig, 30L, 3L, 30L))
+                ),
+                ffw
+            );
+
+            Map<String, Object> effectiveConfig = new HashMap<>(ffwConfig);
+            effectiveConfig.put(FormatNameResolver.CONFIG_FORMAT, "csv");
+            DatasetIdentity f1Dataset = resolver.datasetIdentity("f1.csv", "", "", effectiveConfig);
+            assertNull(
+                "non-anchor file must have no SchemaCacheEntry after FIRST_FILE_WINS + scan seed",
+                cacheService.getSchemaIfPresent(SchemaCacheKey.build(f1, 0L, null, f1Dataset, false))
+            );
+            assertNotNull(
+                "non-anchor file must have StatisticsRecord seeded directly in statisticsStore",
+                cacheService.getStatistics(new StatisticsKey(SchemaCacheKey.build(f1, 0L, null, f1Dataset, false), readConfig))
+            );
+
+            metadataReads.set(0);
+            ExternalSourceResolution.ResolvedSource union = resolveFfw(
+                resolver,
+                glob,
+                configFor(FormatReader.SchemaResolution.UNION_BY_NAME),
+                null
+            );
+            // schema_resolution participates in DatasetIdentity, so UNION_BY_NAME reads all 3 files' own schemas.
+            assertEquals(3, metadataReads.get());
+            List<String> names = union.metadata().schema().stream().map(Attribute::name).toList();
+            assertEquals(Set.of("x", "y", "z"), Set.copyOf(names));
+        }
+    }
+
+    /**
+     * R2 Test 6: A {@link ExternalStats#CHUNK_HAD_ERRORS_KEY} poisoned file and an incomplete non-poison
+     * {@code SourceStatsContribution.StripeFragment} write no {@code StatisticsRecord}; completed sibling
+     * files commit, and the next resolve misses with 0 planning GETs and marks stats partial.
+     */
+    public void testPoisonedAndPartialScanDoesNotSeedCorruptStatistics() throws Exception {
+        String glob = "s3://bucket/r2poison/*.csv";
+        String f0 = "s3://bucket/r2poison/f0.csv";
+        String f1 = "s3://bucket/r2poison/f1.csv";
+        String f2 = "s3://bucket/r2poison/f2.csv";
+        List<Attribute> schema = List.of(attr("x", DataType.LONG));
+        Map<String, List<Attribute>> schemas = Map.of(f0, schema, f1, schema, f2, schema);
+        List<StorageEntry> listing = List.of(entry(f0, 100), entry(f1, 200), entry(f2, 300));
+        StubStorageProvider provider = new StubStorageProvider(Map.of("s3://bucket/r2poison/", listing), schemas);
+        AtomicInteger metadataReads = new AtomicInteger();
+        try (ExternalSourceCacheService cacheService = new ExternalSourceCacheService(cacheEnabledSettings())) {
+            ExternalSourceResolver resolver = csvPromiseResolver(provider, schemas, Map.of(), cacheService, metadataReads);
+            Map<String, Object> config = configFor(FormatReader.SchemaResolution.FIRST_FILE_WINS);
+            ExternalSourceResolution.ResolvedSource cold = resolveFfw(resolver, glob, config, null);
+            assertEquals(1, metadataReads.get());
+
+            String fp = cold.metadata().sourceMetadata().get(ExternalStats.CONFIG_FINGERPRINT_KEY) instanceof String s ? s : "";
+            String readConfig = ReadConfigFingerprint.of(schema, DeclaredReadSpec.NONE);
+            Map<String, Object> poisoned = new LinkedHashMap<>(csvColStatsContribution(fp, readConfig, 30L, 0L, 999L));
+            poisoned.put(ExternalStats.CHUNK_HAD_ERRORS_KEY, Boolean.TRUE);
+            Map<String, Object> incompleteStripe = new LinkedHashMap<>(csvColStatsContribution(fp, readConfig, 15L, -999L, 999L));
+            incompleteStripe.put(ExternalStats.PARTIAL_CHUNK_KEY, Boolean.TRUE);
+            incompleteStripe.put(ExternalStats.STRIPE_SIZE_KEY, 100L);
+            incompleteStripe.put(ExternalStats.STRIPE_ORDINAL_KEY, 0L);
+            incompleteStripe.put(ExternalStats.COVERAGE_START_KEY, 0L);
+            incompleteStripe.put(ExternalStats.COVERAGE_END_KEY, 50L);
+            incompleteStripe.put(ExternalStats.STRIPE_AT_START_KEY, Boolean.TRUE);
+            incompleteStripe.put(ExternalStats.STRIPE_AT_END_KEY, Boolean.FALSE);
+            incompleteStripe.put(ExternalStats.COVERAGE_IS_LAST_KEY, Boolean.FALSE);
+
+            reconcileWithSeed(
+                cacheService,
+                Map.of(
+                    f0,
+                    List.of(csvColStatsContribution(fp, readConfig, 10L, 5L, 20L)),
+                    f1,
+                    List.of(incompleteStripe),
+                    f2,
+                    List.of(poisoned)
+                ),
+                cold
+            );
+
+            Map<String, Object> effectiveConfig = new HashMap<>(config);
+            effectiveConfig.put(FormatNameResolver.CONFIG_FORMAT, "csv");
+            DatasetIdentity f1Dataset = resolver.datasetIdentity("f1.csv", "", "", effectiveConfig);
+            DatasetIdentity f2Dataset = resolver.datasetIdentity("f2.csv", "", "", effectiveConfig);
+            assertNull(
+                "incomplete non-poison stripe fragment f1 must write no StatisticsRecord",
+                cacheService.getStatistics(new StatisticsKey(SchemaCacheKey.build(f1, 0L, null, f1Dataset, false), readConfig))
+            );
+            assertNull(
+                "poisoned f2 must write no StatisticsRecord",
+                cacheService.getStatistics(new StatisticsKey(SchemaCacheKey.build(f2, 0L, null, f2Dataset, false), readConfig))
+            );
+
+            // Warm resolve misses on incomplete/poisoned files with 0 planning GETs and marks stats partial.
+            metadataReads.set(0);
+            ExternalSourceResolution.ResolvedSource warm = resolveFfw(resolver, glob, config, null);
+            assertEquals(0, metadataReads.get());
+            assertEquals(Boolean.TRUE, warm.metadata().sourceMetadata().get(SourceStatisticsSerializer.STATS_PARTIAL));
+            assertNotEquals(0L, warm.metadata().sourceMetadata().get(SourceStatisticsSerializer.columnMinKey("x")));
+            assertNotEquals(-999L, warm.metadata().sourceMetadata().get(SourceStatisticsSerializer.columnMinKey("x")));
+        }
+    }
+
+    /**
+     * R2 Test 7: Budget gate checks the full batch's incremental weight before writing any record of a
+     * {@code DirectStatsSeed} so {@code statistics_cache.evictions == 0}, while {@code datasetAggregateStore}
+     * still fulfills {@code COUNT(*)}. Generous budget admits and warms {@code MIN}/{@code MAX}.
+     */
+    public void testDirectStatsSeedRespectsStatisticsBudget() throws Exception {
+        int fileCount = 20;
+        String glob = "s3://bucket/r2budget/*.csv";
+        List<Attribute> schema = List.of(attr("x", DataType.LONG));
+        Map<String, List<Attribute>> schemas = new HashMap<>();
+        List<StorageEntry> listing = new ArrayList<>(fileCount);
+        for (int i = 0; i < fileCount; i++) {
+            String path = String.format(Locale.ROOT, "s3://bucket/r2budget/f%02d.csv", i);
+            schemas.put(path, schema);
+            listing.add(entry(path, 100 + i));
+        }
+        StubStorageProvider provider = new StubStorageProvider(Map.of("s3://bucket/r2budget/", listing), schemas);
+        String readConfig = ReadConfigFingerprint.of(schema, DeclaredReadSpec.NONE);
+
+        // 1. Refused statisticsBudget: 10 KB total -> 1.5 KB statistics slice < 20 * ~400 B.
+        Settings tinyBudget = Settings.builder()
+            .put("esql.external.cache.size", "10kb")
+            .put("esql.external.cache.enabled", true)
+            .put("esql.external.cache.listing.ttl", "30s")
+            .build();
+        try (ExternalSourceCacheService cacheService = new ExternalSourceCacheService(tinyBudget)) {
+            AtomicInteger metadataReads = new AtomicInteger();
+            ExternalSourceResolver resolver = csvPromiseResolver(provider, schemas, Map.of(), cacheService, metadataReads);
+            Map<String, Object> config = configFor(FormatReader.SchemaResolution.FIRST_FILE_WINS);
+            ExternalSourceResolution.ResolvedSource cold = resolveFfw(resolver, glob, config, null);
+            assertEquals(1, metadataReads.get());
+
+            String fingerprint = cold.metadata().sourceMetadata().get(ExternalStats.CONFIG_FINGERPRINT_KEY) instanceof String s ? s : "";
+            Map<String, List<Map<String, Object>>> contributions = new LinkedHashMap<>();
+            for (int i = 0; i < fileCount; i++) {
+                String path = listing.get(i).path().toString();
+                contributions.put(path, List.of(csvColStatsContribution(fingerprint, readConfig, 10L, i, 100L + i)));
+            }
+            reconcileWithSeed(cacheService, contributions, cold);
+
+            long statsCount = ((Number) cacheService.usageStats().get("statistics_cache.count")).longValue();
+            long evictions = ((Number) cacheService.usageStats().get("statistics_cache.evictions")).longValue();
+            assertThat("refused batch must not retain non-anchor stats records", statsCount, lessThanOrEqualTo(1L));
+            assertEquals("refused batch must cause zero statistics_cache evictions", 0L, evictions);
+
+            Map<String, Object> effectiveConfig = new HashMap<>(config);
+            effectiveConfig.put(FormatNameResolver.CONFIG_FORMAT, "csv");
+            DatasetAggregateKey key = resolver.datasetAggregateKey(GlobExpander.fileListOf(listing, glob), "", "", effectiveConfig);
+            Map<String, Object> aggregate = cacheService.getDatasetAggregate(key);
+            assertNotNull("datasetAggregateStore promise must still fulfill COUNT(*)", aggregate);
+            assertEquals(fileCount * 10L, ((Number) aggregate.get(SourceStatisticsSerializer.STATS_ROW_COUNT)).longValue());
+        }
+
+        // 2. Generous budget: all 20 files admit and warm MIN/MAX serves with 0 GETs.
+        try (ExternalSourceCacheService cacheService = new ExternalSourceCacheService(cacheEnabledSettings())) {
+            AtomicInteger metadataReads = new AtomicInteger();
+            ExternalSourceResolver resolver = csvPromiseResolver(provider, schemas, Map.of(), cacheService, metadataReads);
+            Map<String, Object> config = configFor(FormatReader.SchemaResolution.FIRST_FILE_WINS);
+            ExternalSourceResolution.ResolvedSource cold = resolveFfw(resolver, glob, config, null);
+            assertEquals(1, metadataReads.get());
+
+            String fingerprint = cold.metadata().sourceMetadata().get(ExternalStats.CONFIG_FINGERPRINT_KEY) instanceof String s ? s : "";
+            Map<String, List<Map<String, Object>>> contributions = new LinkedHashMap<>();
+            for (int i = 0; i < fileCount; i++) {
+                String path = listing.get(i).path().toString();
+                contributions.put(path, List.of(csvColStatsContribution(fingerprint, readConfig, 10L, i, 100L + i)));
+            }
+            reconcileWithSeed(cacheService, contributions, cold);
+
+            metadataReads.set(0);
+            ExternalSourceResolution.ResolvedSource warm = resolveFfw(resolver, glob, config, null);
+            assertEquals(0, metadataReads.get());
+            assertEquals(0L, warm.metadata().sourceMetadata().get(SourceStatisticsSerializer.columnMinKey("x")));
+            assertEquals(119L, warm.metadata().sourceMetadata().get(SourceStatisticsSerializer.columnMaxKey("x")));
+            assertEquals(0L, ((Number) cacheService.usageStats().get("statistics_cache.evictions")).longValue());
+        }
+    }
+
+    /**
+     * Provenance isolation across stores: two stores serving identical paths, mtimes, and schemas must never
+     * cross-contaminate, and ambiguous multi-store seeds leave the cache cold.
+     */
+    public void testDirectStatsSeedSourceIsolationAcrossStores() throws Exception {
+        String glob = "s3://bucket/shared/*.csv";
+        String f0 = "s3://bucket/shared/f0.csv";
+        String f1 = "s3://bucket/shared/f1.csv";
+        String f2 = "s3://bucket/shared/f2.csv";
+        List<Attribute> schema = List.of(attr("x", DataType.LONG));
+        Map<String, List<Attribute>> schemas = Map.of(f0, schema, f1, schema, f2, schema);
+        List<StorageEntry> listing = List.of(entry(f0, 100), entry(f1, 200), entry(f2, 300));
+        StubStorageProvider provider = new StubStorageProvider(Map.of("s3://bucket/shared/", listing), schemas);
+        AtomicInteger metadataReads = new AtomicInteger();
+        try (ExternalSourceCacheService cacheService = new ExternalSourceCacheService(cacheEnabledSettings())) {
+            ExternalSourceResolver resolver = csvPromiseResolver(provider, schemas, Map.of(), cacheService, metadataReads);
+            Map<String, Object> configA = new HashMap<>(configFor(FormatReader.SchemaResolution.FIRST_FILE_WINS));
+            configA.put("endpoint", "https://store-a");
+            Map<String, Object> configB = new HashMap<>(configFor(FormatReader.SchemaResolution.FIRST_FILE_WINS));
+            configB.put("endpoint", "https://store-b");
+
+            ExternalSourceResolution.ResolvedSource coldA = resolveFfw(resolver, glob, configA, null);
+            String fpA = coldA.metadata().sourceMetadata().get(ExternalStats.CONFIG_FINGERPRINT_KEY) instanceof String s ? s : "";
+            String rc = ReadConfigFingerprint.of(schema, DeclaredReadSpec.NONE);
+            reconcileWithSeed(
+                cacheService,
+                Map.of(
+                    f0,
+                    List.of(csvColStatsContribution(fpA, rc, 10L, 10L, 50L)),
+                    f1,
+                    List.of(csvColStatsContribution(fpA, rc, 20L, 20L, 40L)),
+                    f2,
+                    List.of(csvColStatsContribution(fpA, rc, 30L, 30L, 45L))
+                ),
+                coldA
+            );
+
+            // Store B scans same paths at same mtime -> Store A stays isolated and Store B warms separately.
+            ExternalSourceResolution.ResolvedSource coldB = resolveFfw(resolver, glob, configB, null);
+            assertNotNull(coldB.directStatsSeed());
+            String fpB = coldB.metadata().sourceMetadata().get(ExternalStats.CONFIG_FINGERPRINT_KEY) instanceof String s ? s : "";
+
+            // Ambiguous multi-seed reconcile leaves Store A intact and writes nothing for Store B.
+            cacheService.reconcileSourceStatsFromContributions(
+                Map.of(f1, List.of(csvColStatsContribution(fpB, rc, 99L, 100L, 500L))),
+                Map.of(f1, List.of(csvColStatsContribution(fpB, rc, 99L, 100L, 500L))),
+                List.of(coldA.directStatsSeed(), coldB.directStatsSeed())
+            );
+            metadataReads.set(0);
+            ExternalSourceResolution.ResolvedSource warmA = resolveFfw(resolver, glob, configA, null);
+            assertEquals(0, metadataReads.get());
+            assertEquals(10L, warmA.metadata().sourceMetadata().get(SourceStatisticsSerializer.columnMinKey("x")));
+            assertEquals(50L, warmA.metadata().sourceMetadata().get(SourceStatisticsSerializer.columnMaxKey("x")));
+
+            // Unique Store B seed warms Store B without disturbing Store A.
+            reconcileWithSeed(
+                cacheService,
+                Map.of(
+                    f0,
+                    List.of(csvColStatsContribution(fpB, rc, 10L, 100L, 200L)),
+                    f1,
+                    List.of(csvColStatsContribution(fpB, rc, 20L, 150L, 500L)),
+                    f2,
+                    List.of(csvColStatsContribution(fpB, rc, 30L, 180L, 300L))
+                ),
+                coldB
+            );
+            metadataReads.set(0);
+            ExternalSourceResolution.ResolvedSource warmA2 = resolveFfw(resolver, glob, configA, null);
+            ExternalSourceResolution.ResolvedSource warmB = resolveFfw(resolver, glob, configB, null);
+            assertEquals(0, metadataReads.get());
+            assertEquals(10L, warmA2.metadata().sourceMetadata().get(SourceStatisticsSerializer.columnMinKey("x")));
+            assertEquals(50L, warmA2.metadata().sourceMetadata().get(SourceStatisticsSerializer.columnMaxKey("x")));
+            assertEquals(100L, warmB.metadata().sourceMetadata().get(SourceStatisticsSerializer.columnMinKey("x")));
+            assertEquals(500L, warmB.metadata().sourceMetadata().get(SourceStatisticsSerializer.columnMaxKey("x")));
+        }
+    }
+
+    /**
+     * Object version isolation at identical mtime: overwriting a file at the same {@code mtime} with a new
+     * {@code version} leaves the old version's entries untouched and seeds/serves the new version cleanly.
+     */
+    public void testDirectStatsSeedVersionChangeAtSameMtime() throws Exception {
+        String glob = "s3://bucket/r2ver/*.csv";
+        String f0 = "s3://bucket/r2ver/f0.csv";
+        String f1 = "s3://bucket/r2ver/f1.csv";
+        String f2 = "s3://bucket/r2ver/f2.csv";
+        List<Attribute> schema = List.of(attr("x", DataType.LONG));
+        Map<String, List<Attribute>> schemas = Map.of(f0, schema, f1, schema, f2, schema);
+        List<StorageEntry> v1Listing = new ArrayList<>(
+            List.of(
+                new StorageEntry(StoragePath.of(f0), 100, Instant.EPOCH, "v1"),
+                new StorageEntry(StoragePath.of(f1), 200, Instant.EPOCH, "v1"),
+                new StorageEntry(StoragePath.of(f2), 300, Instant.EPOCH, "v1")
+            )
+        );
+        StubStorageProvider provider = new StubStorageProvider(Map.of("s3://bucket/r2ver/", v1Listing), schemas);
+        AtomicInteger metadataReads = new AtomicInteger();
+        try (ExternalSourceCacheService cacheService = new ExternalSourceCacheService(cacheEnabledSettings())) {
+            ExternalSourceResolver resolver = csvPromiseResolver(provider, schemas, Map.of(), cacheService, metadataReads);
+            Map<String, Object> config = configFor(FormatReader.SchemaResolution.FIRST_FILE_WINS);
+            ExternalSourceResolution.ResolvedSource coldV1 = resolveFfw(resolver, glob, config, null);
+            String fp = coldV1.metadata().sourceMetadata().get(ExternalStats.CONFIG_FINGERPRINT_KEY) instanceof String s ? s : "";
+            String rc = ReadConfigFingerprint.of(schema, DeclaredReadSpec.NONE);
+            reconcileWithSeed(
+                cacheService,
+                Map.of(
+                    f0,
+                    List.of(csvColStatsContribution(fp, rc, 10L, 1L, 5L)),
+                    f1,
+                    List.of(csvColStatsContribution(fp, rc, 20L, 2L, 10L)),
+                    f2,
+                    List.of(csvColStatsContribution(fp, rc, 30L, 3L, 8L))
+                ),
+                coldV1
+            );
+
+            // Also put a schemaStore entry for f1@v1 to verify v2 reconcile never overwrites v1's schema-matched stats.
+            Map<String, Object> effectiveConfig = new HashMap<>(config);
+            effectiveConfig.put(FormatNameResolver.CONFIG_FORMAT, "csv");
+            DatasetIdentity f1Identity = resolver.datasetIdentity("f1.csv", "", "", effectiveConfig);
+            SchemaCacheKey f1V1Key = SchemaCacheKey.build(f1, 0L, "v1", f1Identity, false);
+            cacheService.getOrComputeSchema(
+                f1V1Key,
+                k -> SchemaCacheEntry.from(
+                    new SimpleSourceMetadata(
+                        schema,
+                        "csv",
+                        f1,
+                        null,
+                        null,
+                        Map.of(ExternalStats.CONFIG_FINGERPRINT_KEY, fp, ExternalStats.READ_CONFIG_FINGERPRINT_KEY, rc),
+                        Map.of()
+                    )
+                )
+            );
+            reconcileWithSeed(cacheService, Map.of(f1, List.of(csvColStatsContribution(fp, rc, 20L, 2L, 10L))), coldV1);
+
+            // Overwrite f1 at the SAME mtime (Instant.EPOCH = 0L) with version "v2".
+            v1Listing.set(1, new StorageEntry(StoragePath.of(f1), 200, Instant.EPOCH, "v2"));
+            cacheService.invalidateListingsAt(StoragePath.of(glob), "");
+            metadataReads.set(0);
+            ExternalSourceResolution.ResolvedSource coldV2 = resolveFfw(resolver, glob, config, null);
+            assertEquals(0, metadataReads.get());
+            assertNull(
+                "v2 must miss column MIN before reconcile",
+                coldV2.metadata().sourceMetadata().get(SourceStatisticsSerializer.columnMinKey("x"))
+            );
+
+            reconcileWithSeed(
+                cacheService,
+                Map.of(
+                    f0,
+                    List.of(csvColStatsContribution(fp, rc, 10L, 1L, 5L)),
+                    f1,
+                    List.of(csvColStatsContribution(fp, rc, 20L, 99L, 999L)),
+                    f2,
+                    List.of(csvColStatsContribution(fp, rc, 30L, 3L, 8L))
+                ),
+                coldV2
+            );
+
+            Map<String, Object> v1Stats = cacheService.getStatistics(StatisticsKey.of(f1V1Key, rc));
+            assertNotNull(v1Stats);
+            assertEquals(10L, v1Stats.get(SourceStatisticsSerializer.columnMaxKey("x")));
+
+            metadataReads.set(0);
+            ExternalSourceResolution.ResolvedSource warmV2 = resolveFfw(resolver, glob, config, null);
+            assertEquals(0, metadataReads.get());
+            assertEquals(1L, warmV2.metadata().sourceMetadata().get(SourceStatisticsSerializer.columnMinKey("x")));
+            assertEquals(999L, warmV2.metadata().sourceMetadata().get(SourceStatisticsSerializer.columnMaxKey("x")));
+        }
+    }
+
+    /**
+     * Missing provenance: calling {@code reconcileSourceStatsFromContributions} without {@link ExternalSourceCacheService.DirectStatsSeed}
+     * must leave non-anchor entries cold rather than writing unverified statistics.
+     */
+    public void testDirectStatsSeedWithoutProvenanceLeavesCacheCold() throws Exception {
+        String glob = "s3://bucket/r2noseed/*.csv";
+        String f0 = "s3://bucket/r2noseed/f0.csv";
+        String f1 = "s3://bucket/r2noseed/f1.csv";
+        String f2 = "s3://bucket/r2noseed/f2.csv";
+        List<Attribute> schema = List.of(attr("x", DataType.LONG));
+        Map<String, List<Attribute>> schemas = Map.of(f0, schema, f1, schema, f2, schema);
+        List<StorageEntry> listing = List.of(entry(f0, 100), entry(f1, 200), entry(f2, 300));
+        StubStorageProvider provider = new StubStorageProvider(Map.of("s3://bucket/r2noseed/", listing), schemas);
+        AtomicInteger metadataReads = new AtomicInteger();
+        try (ExternalSourceCacheService cacheService = new ExternalSourceCacheService(cacheEnabledSettings())) {
+            ExternalSourceResolver resolver = csvPromiseResolver(provider, schemas, Map.of(), cacheService, metadataReads);
+            Map<String, Object> config = configFor(FormatReader.SchemaResolution.FIRST_FILE_WINS);
+            ExternalSourceResolution.ResolvedSource cold = resolveFfw(resolver, glob, config, null);
+            String fp = cold.metadata().sourceMetadata().get(ExternalStats.CONFIG_FINGERPRINT_KEY) instanceof String s ? s : "";
+            String rc = ReadConfigFingerprint.of(schema, DeclaredReadSpec.NONE);
+
+            cacheService.reconcileSourceStatsFromContributions(
+                Map.of(
+                    f0,
+                    List.of(csvColStatsContribution(fp, rc, 10L, 1L, 10L)),
+                    f1,
+                    List.of(csvColStatsContribution(fp, rc, 20L, 2L, 20L)),
+                    f2,
+                    List.of(csvColStatsContribution(fp, rc, 30L, 3L, 30L))
+                )
+            );
+
+            metadataReads.set(0);
+            ExternalSourceResolution.ResolvedSource warm = resolveFfw(resolver, glob, config, null);
+            assertEquals(0, metadataReads.get());
+            assertNull(
+                "without provenance non-anchor column MIN must remain cold",
+                warm.metadata().sourceMetadata().get(SourceStatisticsSerializer.columnMinKey("x"))
+            );
+            assertNull(
+                "without provenance non-anchor column MAX must remain cold",
+                warm.metadata().sourceMetadata().get(SourceStatisticsSerializer.columnMaxKey("x"))
+            );
+        }
+    }
+
+    /**
+     * Non-strict mapped CSV under {@code FIRST_FILE_WINS}: retyping {@code x} ({@code long -> double}) changes the
+     * executed read configuration. Both {@code DirectStatsSeed} and planning lookup use the post-overlay read config,
+     * warming unchanged column {@code y} with 0 GETs while keeping retyped {@code x} poisoned.
+     */
+    public void testDirectStatsSeedNonStrictMappedCsvRetypesOneColumnAndWarmsUnchangedColumn() throws Exception {
+        String glob = "s3://bucket/r2nonstrict/*.csv";
+        String f0 = "s3://bucket/r2nonstrict/f0.csv";
+        String f1 = "s3://bucket/r2nonstrict/f1.csv";
+        String f2 = "s3://bucket/r2nonstrict/f2.csv";
+        List<Attribute> inferredSchema = List.of(attr("x", DataType.LONG), attr("y", DataType.KEYWORD));
+        Map<String, List<Attribute>> schemas = Map.of(f0, inferredSchema, f1, inferredSchema, f2, inferredSchema);
+        List<StorageEntry> listing = List.of(entry(f0, 100), entry(f1, 200), entry(f2, 300));
+        StubStorageProvider provider = new StubStorageProvider(Map.of("s3://bucket/r2nonstrict/", listing), schemas);
+        DatasetMapping nonStrict = new DatasetMapping(
+            new DatasetMapping.Mappings(DatasetMapping.Dynamic.TRUE, Map.of("x", new DatasetFieldMapping("double", null)))
+        );
+        AtomicInteger metadataReads = new AtomicInteger();
+        try (ExternalSourceCacheService cacheService = new ExternalSourceCacheService(cacheEnabledSettings())) {
+            ExternalSourceResolver resolver = csvPromiseResolver(provider, schemas, Map.of(), cacheService, metadataReads);
+            Map<String, Object> config = configFor(FormatReader.SchemaResolution.FIRST_FILE_WINS);
+            Map<String, DatasetMapping> declared = Map.of(glob, nonStrict);
+
+            ExternalSourceResolution.ResolvedSource cold = resolveFfw(resolver, glob, config, declared);
+            assertEquals(1, metadataReads.get());
+            assertNotNull(cold.directStatsSeed());
+
+            List<Attribute> overlaidSchema = List.of(attr("x", DataType.DOUBLE), attr("y", DataType.KEYWORD));
+            String expectedReadConfig = ReadConfigFingerprint.of(overlaidSchema, cold.declaredReadSpec());
+            assertEquals(expectedReadConfig, cold.directStatsSeed().boundReadConfig());
+            assertNotEquals(ReadConfigFingerprint.of(inferredSchema, DeclaredReadSpec.NONE), expectedReadConfig);
+
+            String fp = cold.metadata().sourceMetadata().get(ExternalStats.CONFIG_FINGERPRINT_KEY) instanceof String s ? s : "";
+            reconcileWithSeed(
+                cacheService,
+                Map.of(
+                    f0,
+                    List.of(csvMultiColContribution(fp, expectedReadConfig, 10L, 1.5d, 5.5d, "b", "m")),
+                    f1,
+                    List.of(csvMultiColContribution(fp, expectedReadConfig, 20L, 0.5d, 9.5d, "a", "k")),
+                    f2,
+                    List.of(csvMultiColContribution(fp, expectedReadConfig, 30L, 2.0d, 7.0d, "c", "z"))
+                ),
+                cold
+            );
+
+            metadataReads.set(0);
+            ExternalSourceResolution.ResolvedSource warm = resolveFfw(resolver, glob, config, declared);
+            assertEquals(0, metadataReads.get());
+            Map<String, Object> warmMeta = warm.metadata().sourceMetadata();
+            assertNotEquals(Boolean.TRUE, warmMeta.get(SourceStatisticsSerializer.STATS_PARTIAL));
+            assertEquals("a", warmMeta.get(SourceStatisticsSerializer.columnMinKey("y")));
+            assertEquals("z", warmMeta.get(SourceStatisticsSerializer.columnMaxKey("y")));
+            assertNull("retyped column x must stay poisoned", warmMeta.get(SourceStatisticsSerializer.columnMinKey("x")));
+            assertEquals(60L, warmMeta.get(SourceStatisticsSerializer.STATS_ROW_COUNT));
+        }
+    }
+
+    /**
+     * Batch eviction guarantee: heterogeneous record sizes and already-resident datasets must never cause
+     * {@code statisticsStore} evictions, while incremental column seeding ({@code MIN(x)} then {@code MIN(y)})
+     * updates resident records within budget.
+     */
+    public void testDirectStatsSeedEvictionGuaranteeWithHeterogeneousAndResidentEntries() throws Exception {
+        // 30 KB total -> 4.5 KB statistics budget.
+        Settings tightBudget = Settings.builder()
+            .put("esql.external.cache.size", "30kb")
+            .put("esql.external.cache.enabled", true)
+            .put("esql.external.cache.listing.ttl", "30s")
+            .build();
+        String globA = "s3://bucket/r2a/*.csv";
+        String a0 = "s3://bucket/r2a/a0.csv";
+        String a1 = "s3://bucket/r2a/a1.csv";
+        List<Attribute> schemaA = List.of(attr("x", DataType.LONG), attr("y", DataType.LONG));
+
+        String globB = "s3://bucket/r2b/*.csv";
+        int bCount = 8;
+        List<Attribute> schemaB = List.of(
+            attr("c0", DataType.LONG),
+            attr("c1", DataType.LONG),
+            attr("c2", DataType.LONG),
+            attr("c3", DataType.LONG),
+            attr("c4", DataType.LONG),
+            attr("c5", DataType.LONG)
+        );
+        Map<String, List<Attribute>> schemas = new HashMap<>(Map.of(a0, schemaA, a1, schemaA));
+        List<StorageEntry> listingB = new ArrayList<>(bCount);
+        for (int i = 0; i < bCount; i++) {
+            String path = String.format(Locale.ROOT, "s3://bucket/r2b/b%d.csv", i);
+            schemas.put(path, schemaB);
+            listingB.add(entry(path, 100 + i));
+        }
+        StubStorageProvider provider = new StubStorageProvider(
+            Map.of("s3://bucket/r2a/", List.of(entry(a0, 100), entry(a1, 200)), "s3://bucket/r2b/", listingB),
+            schemas
+        );
+        AtomicInteger metadataReads = new AtomicInteger();
+        try (ExternalSourceCacheService cacheService = new ExternalSourceCacheService(tightBudget)) {
+            ExternalSourceResolver resolver = csvPromiseResolver(provider, schemas, Map.of(), cacheService, metadataReads);
+            Map<String, Object> config = configFor(FormatReader.SchemaResolution.FIRST_FILE_WINS);
+            String rcA = ReadConfigFingerprint.of(schemaA, DeclaredReadSpec.NONE);
+            String rcB = ReadConfigFingerprint.of(schemaB, DeclaredReadSpec.NONE);
+
+            // Seed Dataset A with column x, then incrementally add column y.
+            ExternalSourceResolution.ResolvedSource coldA1 = resolveFfw(resolver, globA, config, null);
+            String fpA = coldA1.metadata().sourceMetadata().get(ExternalStats.CONFIG_FINGERPRINT_KEY) instanceof String s ? s : "";
+            reconcileWithSeed(
+                cacheService,
+                Map.of(
+                    a0,
+                    List.of(csvColStatsContribution(fpA, rcA, 10L, 1L, 10L)),
+                    a1,
+                    List.of(csvColStatsContribution(fpA, rcA, 20L, 2L, 20L))
+                ),
+                coldA1
+            );
+            ExternalSourceResolution.ResolvedSource coldA2 = resolveFfw(resolver, globA, config, null);
+            reconcileWithSeed(
+                cacheService,
+                Map.of(
+                    a0,
+                    List.of(csvMultiColLongContribution(fpA, rcA, 10L, "y", 100L, 200L)),
+                    a1,
+                    List.of(csvMultiColLongContribution(fpA, rcA, 20L, "y", 50L, 300L))
+                ),
+                coldA2
+            );
+            assertEquals(0L, ((Number) cacheService.usageStats().get("statistics_cache.evictions")).longValue());
+
+            // Dataset B: file 0 has 1 tiny column (first-record estimate would fit), files 1..7 carry 6 columns
+            // each so total batch incremental weight + resident A > 4.5 KB budget -> entire batch refused!
+            ExternalSourceResolution.ResolvedSource coldB = resolveFfw(resolver, globB, config, null);
+            String fpB = coldB.metadata().sourceMetadata().get(ExternalStats.CONFIG_FINGERPRINT_KEY) instanceof String s ? s : "";
+            Map<String, List<Map<String, Object>>> bContribs = new LinkedHashMap<>();
+            bContribs.put(listingB.get(0).path().toString(), List.of(csvMultiColLongContribution(fpB, rcB, 10L, "c0", 1L, 5L)));
+            for (int i = 1; i < bCount; i++) {
+                Map<String, Object> wide = new LinkedHashMap<>(promiseContribution(fpB, rcB, 10L));
+                for (int c = 0; c < 6; c++) {
+                    wide.put(SourceStatisticsSerializer.columnMinKey("c" + c), (long) i);
+                    wide.put(SourceStatisticsSerializer.columnMaxKey("c" + c), (long) (i + 10));
+                    wide.put(SourceStatisticsSerializer.columnValueCountKey("c" + c), 10L);
+                    wide.put(SourceStatisticsSerializer.columnNullCountKey("c" + c), 0L);
+                }
+                bContribs.put(listingB.get(i).path().toString(), List.of(wide));
+            }
+            reconcileWithSeed(cacheService, bContribs, coldB);
+
+            assertEquals(0L, ((Number) cacheService.usageStats().get("statistics_cache.evictions")).longValue());
+
+            // Dataset A remains warm with both x and y at 0 GETs!
+            metadataReads.set(0);
+            ExternalSourceResolution.ResolvedSource warmA = resolveFfw(resolver, globA, config, null);
+            assertEquals(0, metadataReads.get());
+            assertEquals(1L, warmA.metadata().sourceMetadata().get(SourceStatisticsSerializer.columnMinKey("x")));
+            assertEquals(50L, warmA.metadata().sourceMetadata().get(SourceStatisticsSerializer.columnMinKey("y")));
+            assertEquals(300L, warmA.metadata().sourceMetadata().get(SourceStatisticsSerializer.columnMaxKey("y")));
+
+            // Dataset B remains cold.
+            ExternalSourceResolution.ResolvedSource warmB = resolveFfw(resolver, globB, config, null);
+            assertNull(
+                "refused Dataset B must remain cold for column stats",
+                warmB.metadata().sourceMetadata().get(SourceStatisticsSerializer.columnMinKey("c0"))
+            );
+        }
+    }
+
+    /**
+     * Direct {@code skip_row} gate: even on a non-cacheable provider (no {@code DatasetAggregate} promise),
+     * {@code error_mode = skip_row} reads all files rather than short-circuiting after the anchor.
+     */
+    public void testNonCacheableSkipRowReadsAllFilesWithoutPromise() throws Exception {
+        String glob = "s3://bucket/r2noncache/*.csv";
+        String f0 = "s3://bucket/r2noncache/f0.csv";
+        String f1 = "s3://bucket/r2noncache/f1.csv";
+        String f2 = "s3://bucket/r2noncache/f2.csv";
+        List<Attribute> schema = List.of(attr("x", DataType.LONG));
+        Map<String, List<Attribute>> schemas = Map.of(f0, schema, f1, schema, f2, schema);
+        Map<String, Long> rowCounts = Map.of(f0, 10L, f1, 20L, f2, 30L);
+        List<StorageEntry> listing = List.of(entry(f0, 100), entry(f1, 200), entry(f2, 300));
+        StubStorageProvider nonCacheableProvider = new StubStorageProvider(Map.of("s3://bucket/r2noncache/", listing), schemas) {
+            @Override
+            public boolean supportsStableMetadata() {
+                return false;
+            }
+        };
+        AtomicInteger metadataReads = new AtomicInteger();
+        try (ExternalSourceCacheService cacheService = new ExternalSourceCacheService(cacheEnabledSettings())) {
+            ExternalSourceResolver resolver = csvPromiseResolver(nonCacheableProvider, schemas, rowCounts, cacheService, metadataReads);
+            Map<String, Object> config = new HashMap<>(configFor(FormatReader.SchemaResolution.FIRST_FILE_WINS));
+            config.put(ErrorPolicy.CONFIG_ERROR_MODE, "skip_row");
+            ExternalSourceResolution.ResolvedSource resolved = resolveFfw(resolver, glob, config, null);
+            assertEquals("non-cacheable skip_row must still read all files (anchor + 3 gather reads)", 4, metadataReads.get());
+            assertEquals(60L, resolved.metadata().sourceMetadata().get(SourceStatisticsSerializer.STATS_ROW_COUNT));
+            assertNull(resolved.directStatsSeed());
+        }
+    }
+
     private static Map<String, Object> csvColStatsContribution(
         @Nullable Object configFingerprint,
         String readConfig,
         long rowCount,
+        long min,
+        long max
+    ) {
+        return csvMultiColLongContribution(configFingerprint, readConfig, rowCount, "x", min, max);
+    }
+
+    private static Map<String, Object> csvMultiColLongContribution(
+        @Nullable Object configFingerprint,
+        String readConfig,
+        long rowCount,
+        String colName,
         long min,
         long max
     ) {
@@ -4314,10 +5162,31 @@ public class ExternalSourceResolverTests extends ESTestCase {
         } else {
             contribution.remove(ExternalStats.CONFIG_FINGERPRINT_KEY);
         }
-        contribution.put(SourceStatisticsSerializer.columnMinKey("x"), min);
-        contribution.put(SourceStatisticsSerializer.columnMaxKey("x"), max);
+        contribution.put(SourceStatisticsSerializer.columnMinKey(colName), min);
+        contribution.put(SourceStatisticsSerializer.columnMaxKey(colName), max);
+        contribution.put(SourceStatisticsSerializer.columnValueCountKey(colName), rowCount);
+        contribution.put(SourceStatisticsSerializer.columnNullCountKey(colName), 0L);
+        return contribution;
+    }
+
+    private static Map<String, Object> csvMultiColContribution(
+        String configFingerprint,
+        String readConfig,
+        long rowCount,
+        double xMin,
+        double xMax,
+        String yMin,
+        String yMax
+    ) {
+        Map<String, Object> contribution = new LinkedHashMap<>(promiseContribution(configFingerprint, readConfig, rowCount));
+        contribution.put(SourceStatisticsSerializer.columnMinKey("x"), xMin);
+        contribution.put(SourceStatisticsSerializer.columnMaxKey("x"), xMax);
         contribution.put(SourceStatisticsSerializer.columnValueCountKey("x"), rowCount);
         contribution.put(SourceStatisticsSerializer.columnNullCountKey("x"), 0L);
+        contribution.put(SourceStatisticsSerializer.columnMinKey("y"), yMin);
+        contribution.put(SourceStatisticsSerializer.columnMaxKey("y"), yMax);
+        contribution.put(SourceStatisticsSerializer.columnValueCountKey("y"), rowCount);
+        contribution.put(SourceStatisticsSerializer.columnNullCountKey("y"), 0L);
         return contribution;
     }
 
@@ -4402,7 +5271,7 @@ public class ExternalSourceResolverTests extends ESTestCase {
         return new ExternalSourceResolver(metadataReadExecutor, module, Settings.EMPTY, cacheService, null, concurrency, null);
     }
 
-    /** Three ndjson files, no row counts (dead fold), strict policy, at the given total cache size. */
+    /** Three stats-less parquet files (dead fold), strict policy, at the given total cache size. */
     private int gatherReadsWithCacheBytes(long cacheBytes) throws Exception {
         return (int) gatherStatsWithCacheBytes(cacheBytes)[0];
     }
@@ -4419,14 +5288,18 @@ public class ExternalSourceResolverTests extends ESTestCase {
             .put("esql.external.cache.listing.ttl", "30s")
             .build();
         try (ExternalSourceCacheService cacheService = new ExternalSourceCacheService(settings)) {
-            String glob = "s3://bucket/nd/*.ndjson";
-            String a = "s3://bucket/nd/a.ndjson", b = "s3://bucket/nd/b.ndjson", c = "s3://bucket/nd/c.ndjson";
+            String glob = "s3://bucket/parq/*.parquet";
+            String a = "s3://bucket/parq/a.parquet", b = "s3://bucket/parq/b.parquet", c = "s3://bucket/parq/c.parquet";
             List<Attribute> schema = List.of(attr("x", DataType.LONG));
             Map<String, List<Attribute>> schemas = Map.of(a, schema, b, schema, c, schema);
             List<StorageEntry> listing = List.of(entry(a, 100), entry(b, 200), entry(c, 300));
-            StubStorageProvider provider = new StubStorageProvider(Map.of("s3://bucket/nd/", listing), schemas);
+            StubStorageProvider provider = new StubStorageProvider(Map.of("s3://bucket/parq/", listing), schemas);
             AtomicInteger reads = new AtomicInteger();
-            ExternalSourceResolver resolver = ndjsonPromiseResolver(provider, schemas, Map.of(), cacheService, reads);
+            ExternalSourceResolver resolver = createResolverWithReader(
+                provider,
+                new StubFormatReaderWithStats(schemas, Map.of(), reads),
+                cacheService
+            );
 
             PlainActionFuture<ExternalSourceResolution> future = new PlainActionFuture<>();
             resolvePaths(

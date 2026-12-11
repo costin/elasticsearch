@@ -37,6 +37,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -140,6 +141,7 @@ public class ExternalSourceCacheService implements Closeable {
         Map<String, Long> pathToMtimeMillis,
         String configFingerprint,
         Map<String, String> pathToReadConfig,
+        @Nullable String commonReadConfig,
         String sourceType,
         String location,
         long registeredAtNanos
@@ -160,6 +162,8 @@ public class ExternalSourceCacheService implements Closeable {
      */
     private static final int MAX_PENDING_DATASET_AGGREGATES = 64;
     private static final int MAX_PENDING_TOTAL_PATHS = 65_536;
+    /** Maximum listing size eligible for scan-time {@code statisticsStore} seeding. */
+    public static final int MAX_SEED_PATHS = MAX_PENDING_TOTAL_PATHS;
 
     /**
      * Entry-count cap for the file-metadata cache. Unlike the schema and listing caches (byte-weighted,
@@ -172,6 +176,25 @@ public class ExternalSourceCacheService implements Closeable {
      */
     private static final int FILE_METADATA_CACHE_MAX_ENTRIES = 100_000;
     private final LinkedHashMap<DatasetAggregateKey, PendingDatasetAggregate> pendingDatasetAggregates = new LinkedHashMap<>();
+
+    /**
+     * Execution-owned provenance for scan-time {@code statisticsStore} seeding of a multi-file
+     * {@code FIRST_FILE_WINS} text scan. Carried on {@code ResolvedSource} / {@code ExternalRelation}
+     * through query execution so reconciliation knows the exact dataset identity, config fingerprint,
+     * executed read configuration, and listing versions without a shared static seed registry.
+     */
+    public record DirectStatsSeed(DatasetIdentity datasetIdentity, String configFingerprint, String boundReadConfig, FileList fileList) {
+        public DirectStatsSeed withBoundReadConfig(String boundReadConfig) {
+            return new DirectStatsSeed(datasetIdentity, configFingerprint, boundReadConfig, fileList);
+        }
+    }
+
+    /**
+     * Serializes batch budget checks and writes when seeding {@code statisticsStore} across a
+     * {@link DirectStatsSeed} so the batch's incremental weight never causes {@code statisticsStore}
+     * to evict existing entries.
+     */
+    private final Object statsSeedCommitLock = new Object();
 
     /**
      * Pending-descriptor expiry horizon: a FIXED constant, long enough to comfortably outlive the longest
@@ -458,6 +481,28 @@ public class ExternalSourceCacheService implements Closeable {
         String sourceType,
         String location
     ) {
+        registerPendingDatasetAggregate(
+            datasetKey,
+            pathToMtimeMillis,
+            expectedFileCount,
+            configFingerprint,
+            pathToReadConfig,
+            null,
+            sourceType,
+            location
+        );
+    }
+
+    public void registerPendingDatasetAggregate(
+        DatasetAggregateKey datasetKey,
+        Map<String, Long> pathToMtimeMillis,
+        int expectedFileCount,
+        String configFingerprint,
+        @Nullable Map<String, String> pathToReadConfig,
+        @Nullable String commonReadConfig,
+        String sourceType,
+        String location
+    ) {
         if (enabled == false || datasetKey == null || pathToMtimeMillis == null || pathToMtimeMillis.size() < 2) {
             return;
         }
@@ -474,7 +519,8 @@ public class ExternalSourceCacheService implements Closeable {
             datasetKey,
             Map.copyOf(pathToMtimeMillis),
             configFingerprint,
-            pathToReadConfig == null ? Map.of() : Map.copyOf(pathToReadConfig),
+            pathToReadConfig == null || pathToReadConfig.isEmpty() ? Map.of() : Map.copyOf(pathToReadConfig),
+            commonReadConfig,
             sourceType,
             location,
             System.nanoTime()
@@ -658,19 +704,48 @@ public class ExternalSourceCacheService implements Closeable {
      * next query's planning-time lookup short-circuits on it. The schema record is not written here.
      */
     public void reconcileSourceStatsFromContributions(Map<String, List<Map<String, Object>>> contributionsPerFile) {
-        if (enabled == false || contributionsPerFile == null || contributionsPerFile.isEmpty()) {
+        reconcileSourceStatsFromContributions(contributionsPerFile, contributionsPerFile, List.of());
+    }
+
+    /**
+     * Coordinator-side entry point without execution-owned seed descriptors; leaves uncached paths cold
+     * rather than writing unverified statistics without provenance.
+     */
+    public void reconcileSourceStatsFromContributions(
+        Map<String, List<Map<String, Object>>> strippedContributions,
+        Map<String, List<Map<String, Object>>> unstrippedContributions
+    ) {
+        reconcileSourceStatsFromContributions(strippedContributions, unstrippedContributions, List.of());
+    }
+
+    /**
+     * Coordinator-side entry point accepting {@code strippedContributions} (for {@code schemaStore}-matched
+     * writes), {@code unstrippedContributions}, and execution-owned {@code directSeeds} (for provenance-verified
+     * read-addressed {@code statisticsStore} seeding when {@code FIRST_FILE_WINS} skipped non-anchor inference).
+     */
+    public void reconcileSourceStatsFromContributions(
+        Map<String, List<Map<String, Object>>> strippedContributions,
+        Map<String, List<Map<String, Object>>> unstrippedContributions,
+        List<DirectStatsSeed> directSeeds
+    ) {
+        boolean hasStripped = strippedContributions != null && strippedContributions.isEmpty() == false;
+        boolean hasUnstripped = unstrippedContributions != null && unstrippedContributions.isEmpty() == false;
+        if (enabled == false || (hasStripped == false && hasUnstripped == false)) {
             return;
         }
+        Map<String, List<SeedFileCandidate>> seedIndex = hasUnstripped
+            ? buildSeedPathIndex(directSeeds, unstrippedContributions.keySet())
+            : Map.of();
         // Snapshot the glob's entries BEFORE any commit writes: under weight pressure the first put() can
         // LRU-evict files #2..N's entries before their deltas apply. See snapshotEntriesByPath.
-        Map<String, List<Map.Entry<SchemaCacheKey, SchemaCacheEntry>>> preCommitSnapshot = snapshotEntriesByPath(
-            contributionsPerFile.keySet()
-        );
+        Map<String, List<Map.Entry<SchemaCacheKey, SchemaCacheEntry>>> preCommitSnapshot = hasStripped
+            ? snapshotEntriesByPath(strippedContributions.keySet())
+            : Map.of();
         // LinkedHashMap, not HashMap: commit whole-file entries in the caller's contribution order so the
         // reconcile (and which sibling a capacity sweep hits during a commit) is deterministic rather
         // than dependent on path hashCode. Final per-entry state is order-independent (each path keys a
         // distinct entry; a swept sibling is recovered per key), so this only pins reproducibility.
-        Map<String, Map<String, Object>> merged = new LinkedHashMap<>(contributionsPerFile.size());
+        Map<String, Map<String, Object>> merged = hasStripped ? new LinkedHashMap<>(strippedContributions.size()) : Map.of();
         // Per-path whole-file stats this reconcile PROVED complete (a whole-file contribution, or a
         // stripe delta whose committed fold reached 0..K+EOF). Input to the pending dataset-aggregate
         // fulfillment below: a dataset promise is honored only when every one of its paths lands here.
@@ -682,8 +757,48 @@ public class ExternalSourceCacheService implements Closeable {
         synchronized (pendingDatasetAggregates) {
             anyPendingDatasetAggregate = pendingDatasetAggregates.isEmpty() == false;
         }
-        Map<String, Map<String, Object>> completedWholeFile = new HashMap<>(contributionsPerFile.size());
+        boolean sameInput = strippedContributions == unstrippedContributions;
+        boolean hasSeeds = seedIndex.isEmpty() == false;
+        Map<String, Map<String, Object>> unstrippedMerged = hasSeeds ? new LinkedHashMap<>(seedIndex.size()) : Map.of();
+        Map<String, Map<String, Object>> completedWholeFile = anyPendingDatasetAggregate && hasStripped
+            ? new HashMap<>(strippedContributions.size())
+            : Map.of();
+        if (hasStripped) {
+            classifyAndMergeContributions(
+                strippedContributions,
+                preCommitSnapshot,
+                true,
+                null,
+                merged,
+                anyPendingDatasetAggregate ? completedWholeFile : null,
+                sameInput && hasSeeds ? unstrippedMerged : null,
+                hasSeeds ? seedIndex.keySet() : null
+            );
+        }
+        if (hasSeeds && sameInput == false && hasUnstripped) {
+            classifyAndMergeContributions(unstrippedContributions, Map.of(), false, seedIndex.keySet(), unstrippedMerged, null, null, null);
+        }
+        reconcileSourceStats(merged, unstrippedMerged, preCommitSnapshot, seedIndex);
+        if (anyPendingDatasetAggregate) {
+            fulfillPendingDatasetAggregates(completedWholeFile);
+        }
+    }
+
+    private void classifyAndMergeContributions(
+        Map<String, List<Map<String, Object>>> contributionsPerFile,
+        Map<String, List<Map.Entry<SchemaCacheKey, SchemaCacheEntry>>> preCommitSnapshot,
+        boolean commitStripesToSchemaStore,
+        @Nullable Set<String> pathFilter,
+        Map<String, Map<String, Object>> mergedOut,
+        @Nullable Map<String, Map<String, Object>> completedWholeFileOut,
+        @Nullable Map<String, Map<String, Object>> mirrorUnstrippedOut,
+        @Nullable Set<String> unstrippedSeedPaths
+    ) {
         for (Map.Entry<String, List<Map<String, Object>>> e : contributionsPerFile.entrySet()) {
+            String path = e.getKey();
+            if (pathFilter != null && pathFilter.contains(path) == false) {
+                continue;
+            }
             List<Map<String, Object>> contributions = e.getValue();
             if (contributions == null || contributions.isEmpty()) {
                 continue;
@@ -718,22 +833,30 @@ public class ExternalSourceCacheService implements Closeable {
             if (wholeFile.isEmpty() == false) {
                 // A whole-file read is authoritative for the whole file; fragments (if any arrived
                 // alongside) add nothing and must not be summed on top.
-                Map<String, Object> mergedForFile = mergeWholeFileContributions(e.getKey(), wholeFile);
+                Map<String, Object> mergedForFile = mergeWholeFileContributions(path, wholeFile);
                 if (mergedForFile != null && mergedForFile.isEmpty() == false) {
-                    merged.put(e.getKey(), mergedForFile);
-                    if (anyPendingDatasetAggregate) {
-                        completedWholeFile.put(e.getKey(), mergedForFile);
+                    mergedOut.put(path, mergedForFile);
+                    if (mirrorUnstrippedOut != null && unstrippedSeedPaths != null && unstrippedSeedPaths.contains(path)) {
+                        mirrorUnstrippedOut.put(path, mergedForFile);
+                    }
+                    if (completedWholeFileOut != null) {
+                        completedWholeFileOut.put(path, mergedForFile);
                     }
                 }
                 continue;
             }
             StripeDelta delta = foldStripeFragments(fragments);
             if (delta == null) {
-                logger.debug("dropping captured stats for [{}]: no complete stripe among fragments", e.getKey());
+                logger.debug("dropping captured stats for [{}]: no complete stripe among fragments", path);
                 continue;
             }
-            Map<String, Object> foldedWholeFile = commitStripeDelta(e.getKey(), delta, preCommitSnapshot.get(e.getKey()));
-            if (anyPendingDatasetAggregate) {
+            Map<String, Object> foldedWholeFile = commitStripesToSchemaStore
+                ? commitStripeDelta(path, delta, preCommitSnapshot.get(path))
+                : null;
+            boolean needDirectFold = completedWholeFileOut != null
+                || commitStripesToSchemaStore == false
+                || (mirrorUnstrippedOut != null && unstrippedSeedPaths != null && unstrippedSeedPaths.contains(path));
+            if (needDirectFold) {
                 if (foldedWholeFile == null) {
                     // The entry-side fold requires a matching schema entry to still be cached, but under the
                     // exact LRU pressure the dataset aggregate exists for, those entries are already
@@ -743,14 +866,103 @@ public class ExternalSourceCacheService implements Closeable {
                     foldedWholeFile = foldQueryDeltaStripes(delta);
                 }
                 if (foldedWholeFile != null) {
-                    completedWholeFile.put(e.getKey(), foldedWholeFile);
+                    if (commitStripesToSchemaStore == false) {
+                        mergedOut.put(path, foldedWholeFile);
+                    }
+                    if (completedWholeFileOut != null) {
+                        completedWholeFileOut.put(path, foldedWholeFile);
+                    }
+                    if (mirrorUnstrippedOut != null && unstrippedSeedPaths != null && unstrippedSeedPaths.contains(path)) {
+                        mirrorUnstrippedOut.put(path, foldedWholeFile);
+                    }
                 }
             }
         }
-        reconcileSourceStats(merged, preCommitSnapshot);
-        if (anyPendingDatasetAggregate) {
-            fulfillPendingDatasetAggregates(completedWholeFile);
+    }
+
+    private record SeedFileCandidate(DirectStatsSeed seed, long mtimeMillis, @Nullable String version) {}
+
+    private enum SeedMatchKind {
+        NONE,
+        UNIQUE,
+        AMBIGUOUS
+    }
+
+    private record SeedResolution(SeedMatchKind kind, @Nullable DirectStatsSeed seed, @Nullable String version) {
+        static final SeedResolution NONE = new SeedResolution(SeedMatchKind.NONE, null, null);
+        static final SeedResolution AMBIGUOUS = new SeedResolution(SeedMatchKind.AMBIGUOUS, null, null);
+    }
+
+    private record PendingSeedWrite(StatisticsKey key, Map<String, Object> identity, Map<String, Object> measurements) {}
+
+    private static Map<String, List<SeedFileCandidate>> buildSeedPathIndex(
+        @Nullable List<DirectStatsSeed> directSeeds,
+        Set<String> capturedPaths
+    ) {
+        if (directSeeds == null || directSeeds.isEmpty() || capturedPaths.isEmpty()) {
+            return Map.of();
         }
+        Map<String, List<SeedFileCandidate>> index = new HashMap<>();
+        for (DirectStatsSeed seed : directSeeds) {
+            if (seed == null
+                || seed.datasetIdentity() == null
+                || seed.configFingerprint() == null
+                || seed.boundReadConfig() == null
+                || seed.boundReadConfig().isEmpty()
+                || seed.fileList() == null
+                || seed.fileList().fileCount() < 2
+                || seed.fileList().fileCount() > MAX_SEED_PATHS) {
+                continue;
+            }
+            FileList fileList = seed.fileList();
+            for (int i = 0; i < fileList.fileCount(); i++) {
+                String path = fileList.path(i).toString();
+                if (capturedPaths.contains(path) == false) {
+                    continue;
+                }
+                long mtime = fileList.lastModifiedMillis(i);
+                String version = fileList.version(i);
+                List<SeedFileCandidate> bucket = index.computeIfAbsent(path, ignored -> new ArrayList<>(1));
+                boolean duplicateSameSeed = false;
+                for (SeedFileCandidate existing : bucket) {
+                    if (existing.seed() == seed && existing.mtimeMillis() == mtime && Objects.equals(existing.version(), version)) {
+                        duplicateSameSeed = true;
+                        break;
+                    }
+                }
+                if (duplicateSameSeed == false) {
+                    bucket.add(new SeedFileCandidate(seed, mtime, version));
+                }
+            }
+        }
+        return index.isEmpty() ? Map.of() : index;
+    }
+
+    private static SeedResolution resolveSeed(
+        @Nullable List<SeedFileCandidate> candidates,
+        long mtimeMillis,
+        @Nullable Object fingerprint,
+        @Nullable String readConfig
+    ) {
+        if (candidates == null || candidates.isEmpty() || readConfig == null) {
+            return SeedResolution.NONE;
+        }
+        DirectStatsSeed firstSeed = null;
+        String firstVersion = null;
+        for (SeedFileCandidate candidate : candidates) {
+            if (candidate.mtimeMillis() == mtimeMillis
+                && Objects.equals(candidate.seed().configFingerprint(), fingerprint)
+                && candidate.seed().boundReadConfig().equals(readConfig)) {
+                if (firstSeed == null) {
+                    firstSeed = candidate.seed();
+                    firstVersion = candidate.version();
+                } else if (firstSeed.datasetIdentity().participants().equals(candidate.seed().datasetIdentity().participants()) == false
+                    || Objects.equals(firstVersion, candidate.version()) == false) {
+                        return SeedResolution.AMBIGUOUS;
+                    }
+            }
+        }
+        return firstSeed == null ? SeedResolution.NONE : new SeedResolution(SeedMatchKind.UNIQUE, firstSeed, firstVersion);
     }
 
     /**
@@ -918,7 +1130,9 @@ public class ExternalSourceCacheService implements Closeable {
             // of rows. Without it the multi-file rail is a way around that gate — a declared glob could be handed the
             // sum of an inferred read's counts. Compared per path, and only where this resolution recorded what it
             // expects for that path; an unrecorded path falls back to the config-level check alone.
-            String expectedReadConfig = pending.pathToReadConfig().get(expected.getKey());
+            String expectedReadConfig = pending.commonReadConfig() != null
+                ? pending.commonReadConfig()
+                : pending.pathToReadConfig().get(expected.getKey());
             if (expectedReadConfig != null) {
                 Object contributionReadConfig = stats.get(ExternalStats.READ_CONFIG_FINGERPRINT_KEY);
                 boolean licensed = ExternalStats.rowCountCrossesReadConfigs(stats);
@@ -995,6 +1209,17 @@ public class ExternalSourceCacheService implements Closeable {
         Object fingerprint,
         @Nullable List<Map.Entry<SchemaCacheKey, SchemaCacheEntry>> fallback
     ) {
+        return collectMatchingEntries(path, mtimeMillis, fingerprint, fallback, null, null);
+    }
+
+    private List<Map.Entry<SchemaCacheKey, SchemaCacheEntry>> collectMatchingEntries(
+        String path,
+        long mtimeMillis,
+        Object fingerprint,
+        @Nullable List<Map.Entry<SchemaCacheKey, SchemaCacheEntry>> fallback,
+        @Nullable DirectStatsSeed expectedSeed,
+        @Nullable String expectedVersion
+    ) {
         List<Map.Entry<SchemaCacheKey, SchemaCacheEntry>> matches = new ArrayList<>();
         // Cache.forEach iterates each segment's HashMap under the segment's readLock, making it safe
         // against concurrent LRU mutations: promote() (called by get(), computeIfAbsent, etc. on any
@@ -1003,7 +1228,8 @@ public class ExternalSourceCacheService implements Closeable {
         // are therefore unsafe here. Do NOT call get() or put() inside the forEach consumer — the
         // segment readLock is not reentrant and put() acquires the segment writeLock.
         schemaStore.forEach((key, existing) -> {
-            if (matchesContribution(key, existing, path, mtimeMillis, fingerprint)) {
+            if (matchesContribution(key, existing, path, mtimeMillis, fingerprint)
+                && matchesExpectedSeed(key, expectedSeed, expectedVersion)) {
                 matches.add(Map.entry(key, existing));
             }
         });
@@ -1015,7 +1241,8 @@ public class ExternalSourceCacheService implements Closeable {
             int recovered = 0;
             for (Map.Entry<SchemaCacheKey, SchemaCacheEntry> candidate : fallback) {
                 if (liveKeys.contains(candidate.getKey()) == false
-                    && matchesContribution(candidate.getKey(), candidate.getValue(), path, mtimeMillis, fingerprint)) {
+                    && matchesContribution(candidate.getKey(), candidate.getValue(), path, mtimeMillis, fingerprint)
+                    && matchesExpectedSeed(candidate.getKey(), expectedSeed, expectedVersion)) {
                     matches.add(candidate);
                     recovered++;
                 }
@@ -1044,6 +1271,18 @@ public class ExternalSourceCacheService implements Closeable {
             }
         }
         return matches;
+    }
+
+    private static boolean matchesExpectedSeed(
+        SchemaCacheKey key,
+        @Nullable DirectStatsSeed expectedSeed,
+        @Nullable String expectedVersion
+    ) {
+        if (expectedSeed == null) {
+            return true;
+        }
+        return key.dataset().participants().equals(expectedSeed.datasetIdentity().participants())
+            && Objects.equals(key.version(), expectedVersion);
     }
 
     /**
@@ -1485,7 +1724,7 @@ public class ExternalSourceCacheService implements Closeable {
      * so the serve safe-misses rather than coercing a wrong value (e.g. {@code ((Number) d).longValue()}
      * overflow garbage). Returns the input unchanged when no column needed coercion.
      */
-    static Map<String, Object> coerceColumnStatsToResolvedTypes(
+    public static Map<String, Object> coerceColumnStatsToResolvedTypes(
         Map<String, Object> statsMap,
         String[] columnNames,
         DataType[] columnTypes,
@@ -1766,7 +2005,7 @@ public class ExternalSourceCacheService implements Closeable {
         if (enabled == false || mergedStatsPerFile == null || mergedStatsPerFile.isEmpty()) {
             return;
         }
-        reconcileSourceStats(mergedStatsPerFile, snapshotEntriesByPath(mergedStatsPerFile.keySet()));
+        reconcileSourceStats(mergedStatsPerFile, Map.of(), snapshotEntriesByPath(mergedStatsPerFile.keySet()), Map.of());
     }
 
     /**
@@ -1777,18 +2016,40 @@ public class ExternalSourceCacheService implements Closeable {
      */
     private void reconcileSourceStats(
         Map<String, Map<String, Object>> mergedStatsPerFile,
-        Map<String, List<Map.Entry<SchemaCacheKey, SchemaCacheEntry>>> preCommitSnapshot
+        Map<String, Map<String, Object>> unstrippedStatsPerFile,
+        Map<String, List<Map.Entry<SchemaCacheKey, SchemaCacheEntry>>> preCommitSnapshot,
+        Map<String, List<SeedFileCandidate>> seedIndex
     ) {
-        if (enabled == false || mergedStatsPerFile == null || mergedStatsPerFile.isEmpty()) {
+        boolean hasMerged = mergedStatsPerFile != null && mergedStatsPerFile.isEmpty() == false;
+        boolean hasUnstripped = unstrippedStatsPerFile != null && unstrippedStatsPerFile.isEmpty() == false && seedIndex.isEmpty() == false;
+        if (enabled == false || (hasMerged == false && hasUnstripped == false)) {
             return;
         }
-        for (Map.Entry<String, Map<String, Object>> entry : mergedStatsPerFile.entrySet()) {
-            String path = entry.getKey();
-            Map<String, Object> mergedStats = entry.getValue();
-            if (path == null || mergedStats == null || mergedStats.isEmpty()) {
+        Collection<String> paths;
+        if (hasUnstripped == false) {
+            if (hasMerged == false) {
+                return;
+            }
+            paths = mergedStatsPerFile.keySet();
+        } else if (hasMerged == false) {
+            paths = unstrippedStatsPerFile.keySet();
+        } else {
+            LinkedHashSet<String> union = new LinkedHashSet<>(mergedStatsPerFile.keySet());
+            union.addAll(unstrippedStatsPerFile.keySet());
+            paths = union;
+        }
+        Map<DirectStatsSeed, List<PendingSeedWrite>> pendingSeedBatches = new LinkedHashMap<>();
+        for (String path : paths) {
+            if (path == null) {
                 continue;
             }
-            Object mtimeObj = mergedStats.get(ExternalStats.MTIME_MILLIS_KEY);
+            Map<String, Object> mergedStats = hasMerged ? mergedStatsPerFile.get(path) : null;
+            Map<String, Object> unstrippedStats = hasUnstripped ? unstrippedStatsPerFile.get(path) : null;
+            Map<String, Object> referenceStats = mergedStats != null ? mergedStats : unstrippedStats;
+            if (referenceStats == null || referenceStats.isEmpty()) {
+                continue;
+            }
+            Object mtimeObj = referenceStats.get(ExternalStats.MTIME_MILLIS_KEY);
             if (mtimeObj instanceof Number == false) {
                 continue;
             }
@@ -1799,7 +2060,15 @@ public class ExternalSourceCacheService implements Closeable {
             // them, and it is node-stable because both sides ask the same reader for it: the data node's
             // contribution and the coordinator's entry derive it from one place, so the guard holds across JVMs
             // (coordinator != data node) — the warm short-circuit's whole point.
-            Object contributionFingerprint = mergedStats.get(ExternalStats.CONFIG_FINGERPRINT_KEY);
+            Object contributionFingerprint = referenceStats.get(ExternalStats.CONFIG_FINGERPRINT_KEY);
+            // Read directly, as applicableStats does, and with its rule: an empty string is not a stamp, so
+            // absence and "" stay indistinguishable to every comparator.
+            Object stamp = referenceStats.get(ExternalStats.READ_CONFIG_FINGERPRINT_KEY);
+            String contributionReadConfig = stamp instanceof String str && str.isEmpty() == false ? str : null;
+            SeedResolution seedResolution = resolveSeed(seedIndex.get(path), mtimeMillis, contributionFingerprint, contributionReadConfig);
+            if (seedResolution.kind() == SeedMatchKind.AMBIGUOUS) {
+                continue;
+            }
             // Serialize the read-modify-write per file path with the same lock commitStripeDelta uses:
             // this method and applyStripeDelta both collect matching entries under forEach, then enrich
             // and re-put each. A reconcile racing a stripe commit (or another reconcile) for the same
@@ -1811,58 +2080,113 @@ public class ExternalSourceCacheService implements Closeable {
                     path,
                     mtimeMillis,
                     contributionFingerprint,
-                    preCommitSnapshot.get(path)
+                    preCommitSnapshot.get(path),
+                    seedResolution.seed(),
+                    seedResolution.version()
                 );
-                // Read directly, as applicableStats does, and with its rule: an empty string is not a stamp, so
-                // absence and "" stay indistinguishable to every comparator.
-                Object stamp = mergedStats.get(ExternalStats.READ_CONFIG_FINGERPRINT_KEY);
-                String contributionReadConfig = stamp instanceof String str && str.isEmpty() == false ? str : null;
-                // Schema records differing only in their sample depth share one statistics address (see
-                // StatisticsKey), so the writes are collected per address and filed once. Where one record's own
-                // read and another's harvested read land on the same address, the own read wins: it is the same
-                // read, normalised against its own types, and filing the raw harvest over or under it would keep
-                // an extremum the coercion dropped.
-                Map<StatisticsKey, PendingStatistics> pending = new LinkedHashMap<>();
-                for (Map.Entry<SchemaCacheKey, SchemaCacheEntry> match : matchingEntries) {
-                    SchemaCacheKey key = match.getKey();
-                    SchemaCacheEntry existing = match.getValue();
-
-                    // The schema record is never written here any more: it describes the file, and a measurement
-                    // is a property of a read. Everything this loop files goes to the statistics store, under
-                    // the read that produced it.
-                    //
-                    // Two addresses, and they differ only in whose types the measurement is normalised against.
-                    String ownRead = readConfigStampOf(existing);
-                    Map<String, Object> applicable = applicableStats(existing, mergedStats);
-
-                    // (1) The file's OWN read — the one the schema record was resolved under. What
-                    // applicableStats admits is normalised against this record's types, which are the right
-                    // types precisely because this address IS this record's read. A strict licence admits the
-                    // physical row count alone, so that is all this address takes.
-                    if (applicable != null) {
-                        Map<String, Object> coerced = coerceColumnStatsToResolvedTypes(
-                            applicable,
-                            existing.columnNames(),
-                            existing.columnTypes(),
-                            true
-                        );
-                        pending.put(StatisticsKey.of(key, ownRead), new PendingStatistics(statisticsIdentity(existing), coerced));
+                if (matchingEntries.isEmpty() == false) {
+                    if (mergedStats == null || mergedStats.isEmpty()) {
+                        continue;
                     }
+                    // Schema records differing only in their sample depth share one statistics address (see
+                    // StatisticsKey), so the writes are collected per address and filed once. Where one record's own
+                    // read and another's harvested read land on the same address, the own read wins: it is the same
+                    // read, normalised against its own types, and filing the raw harvest over or under it would keep
+                    // an extremum the coercion dropped.
+                    Map<StatisticsKey, PendingStatistics> pending = new LinkedHashMap<>();
+                    for (Map.Entry<SchemaCacheKey, SchemaCacheEntry> match : matchingEntries) {
+                        SchemaCacheKey key = match.getKey();
+                        SchemaCacheEntry existing = match.getValue();
 
-                    // (2) The read that actually produced this harvest, when it is not the record's own. Stored
-                    // as harvested, with no coercion at all: there is no record whose types are the right ones
-                    // to normalise against, and inventing one is exactly what used to go wrong. A measurement
-                    // the own-read address did not take WHOLE still belongs to its own read rather than being
-                    // dropped, which covers both a refusal and the licensed partial admission that is the
-                    // default error mode.
-                    if (applicable != mergedStats && Objects.equals(contributionReadConfig, ownRead) == false) {
-                        pending.putIfAbsent(
-                            StatisticsKey.of(key, contributionReadConfig),
-                            new PendingStatistics(statisticsIdentity(existing), mergedStats)
+                        // The schema record is never written here any more: it describes the file, and a measurement
+                        // is a property of a read. Everything this loop files goes to the statistics store, under
+                        // the read that produced it.
+                        //
+                        // Two addresses, and they differ only in whose types the measurement is normalised against.
+                        String ownRead = readConfigStampOf(existing);
+                        Map<String, Object> applicable = applicableStats(existing, mergedStats);
+
+                        // (1) The file's OWN read — the one the schema record was resolved under. What
+                        // applicableStats admits is normalised against this record's types, which are the right
+                        // types precisely because this address IS this record's read. A strict licence admits the
+                        // physical row count alone, so that is all this address takes.
+                        if (applicable != null) {
+                            Map<String, Object> coerced = coerceColumnStatsToResolvedTypes(
+                                applicable,
+                                existing.columnNames(),
+                                existing.columnTypes(),
+                                true
+                            );
+                            pending.put(StatisticsKey.of(key, ownRead), new PendingStatistics(statisticsIdentity(existing), coerced));
+                        }
+
+                        // (2) The read that actually produced this harvest, when it is not the record's own. Stored
+                        // as harvested, with no coercion at all: there is no record whose types are the right ones
+                        // to normalise against, and inventing one is exactly what used to go wrong. A measurement
+                        // the own-read address did not take WHOLE still belongs to its own read rather than being
+                        // dropped, which covers both a refusal and the licensed partial admission that is the
+                        // default error mode.
+                        if (applicable != mergedStats && Objects.equals(contributionReadConfig, ownRead) == false) {
+                            pending.putIfAbsent(
+                                StatisticsKey.of(key, contributionReadConfig),
+                                new PendingStatistics(statisticsIdentity(existing), mergedStats)
+                            );
+                        }
+                    }
+                    pending.forEach((statsKey, write) -> fileStatistics(statsKey, write.identity(), write.measurements()));
+                } else if (seedResolution.seed() != null
+                    && unstrippedStats != null
+                    && unstrippedStats.isEmpty() == false
+                    && contributionReadConfig != null) {
+                        DirectStatsSeed seed = seedResolution.seed();
+                        SchemaCacheKey fileKey = SchemaCacheKey.build(
+                            path,
+                            mtimeMillis,
+                            seedResolution.version(),
+                            seed.datasetIdentity(),
+                            false
                         );
+                        StatisticsKey statsKey = StatisticsKey.of(fileKey, contributionReadConfig);
+                        Map<String, Object> identity = statisticsIdentity(mtimeMillis, contributionFingerprint);
+                        pendingSeedBatches.computeIfAbsent(seed, k -> new ArrayList<>())
+                            .add(new PendingSeedWrite(statsKey, identity, unstrippedStats));
+                    }
+            }
+        }
+        commitPendingSeedBatches(pendingSeedBatches);
+    }
+
+    private void commitPendingSeedBatches(Map<DirectStatsSeed, List<PendingSeedWrite>> pendingSeedBatches) {
+        if (pendingSeedBatches.isEmpty()) {
+            return;
+        }
+        synchronized (statsSeedCommitLock) {
+            long maxEntry = statisticsStore.maxEntryBytes();
+            long budget = statisticsStore.budgetBytes();
+            for (List<PendingSeedWrite> batch : pendingSeedBatches.values()) {
+                long incrementalBytes = 0L;
+                List<Map.Entry<StatisticsKey, StatisticsRecord>> prepared = new ArrayList<>(batch.size());
+                boolean oversized = false;
+                for (PendingSeedWrite write : batch) {
+                    StatisticsRecord prior = statisticsStore.get(write.key());
+                    long priorBytes = prior == null ? 0L : prior.estimatedBytes();
+                    Map<String, Object> merged = new HashMap<>(prior == null ? Map.of() : prior.measurements());
+                    merged.putAll(write.identity());
+                    merged.putAll(write.measurements());
+                    StatisticsRecord candidate = new StatisticsRecord(merged);
+                    long candidateBytes = candidate.estimatedBytes();
+                    if (candidateBytes > maxEntry) {
+                        oversized = true;
+                        break;
+                    }
+                    incrementalBytes += Math.max(0L, candidateBytes - priorBytes);
+                    prepared.add(Map.entry(write.key(), candidate));
+                }
+                if (oversized == false && prepared.isEmpty() == false && statisticsStore.cache().weight() + incrementalBytes <= budget) {
+                    for (Map.Entry<StatisticsKey, StatisticsRecord> entry : prepared) {
+                        statisticsStore.putIfWithinCeiling(entry.getKey(), entry.getValue());
                     }
                 }
-                pending.forEach((statsKey, write) -> fileStatistics(statsKey, write.identity(), write.measurements()));
             }
         }
     }
@@ -1898,12 +2222,17 @@ public class ExternalSourceCacheService implements Closeable {
      * its columns, its types, its warnings — is deliberately not here: a statistics record holds no shape.
      */
     private static Map<String, Object> statisticsIdentity(SchemaCacheEntry schemaRecord) {
+        return statisticsIdentity(
+            schemaRecord.safeMetadata().get(ExternalStats.MTIME_MILLIS_KEY),
+            schemaRecord.safeMetadata().get(ExternalStats.CONFIG_FINGERPRINT_KEY)
+        );
+    }
+
+    private static Map<String, Object> statisticsIdentity(@Nullable Object mtime, @Nullable Object fingerprint) {
         Map<String, Object> identity = new HashMap<>(2);
-        Object mtime = schemaRecord.safeMetadata().get(ExternalStats.MTIME_MILLIS_KEY);
         if (mtime != null) {
             identity.put(ExternalStats.MTIME_MILLIS_KEY, mtime);
         }
-        Object fingerprint = schemaRecord.safeMetadata().get(ExternalStats.CONFIG_FINGERPRINT_KEY);
         if (fingerprint != null) {
             identity.put(ExternalStats.CONFIG_FINGERPRINT_KEY, fingerprint);
         }
@@ -1923,12 +2252,16 @@ public class ExternalSourceCacheService implements Closeable {
        /** One reconcile write, held until every matching schema record has said what goes to its address. */
     private record PendingStatistics(Map<String, Object> identity, Map<String, Object> measurements) {}
 
-    private void fileStatistics(StatisticsKey key, Map<String, Object> identity, Map<String, Object> measurements) {
+    private StatisticsRecord prepareStatisticsRecord(StatisticsKey key, Map<String, Object> identity, Map<String, Object> measurements) {
         StatisticsRecord prior = statisticsStore.get(key);
         Map<String, Object> merged = new HashMap<>(prior == null ? Map.of() : prior.measurements());
         merged.putAll(identity);
         merged.putAll(measurements);
-        statisticsStore.putIfWithinCeiling(key, new StatisticsRecord(merged));
+        return new StatisticsRecord(merged);
+    }
+
+    private void fileStatistics(StatisticsKey key, Map<String, Object> identity, Map<String, Object> measurements) {
+        statisticsStore.putIfWithinCeiling(key, prepareStatisticsRecord(key, identity, measurements));
     }
 
     public void setEnabled(boolean enabled) {
