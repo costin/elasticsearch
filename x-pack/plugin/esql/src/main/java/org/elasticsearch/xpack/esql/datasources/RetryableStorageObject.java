@@ -516,21 +516,10 @@ class RetryableStorageObject implements StorageObject, ResumeBypassingStorageObj
                 retryPolicy.notifySuccess();
                 // Read succeeded; publish the cumulative backoff spent getting here (skipped when it never retried).
                 retryCounters.addReadStall(accumulatedBackoffMillis);
-                // Do NOT route a throw from listener.onResponse into onFailure — that would
-                // trigger retry logic or double-complete the downstream listener. Propagate
-                // the exception directly so the caller's uncaught-exception handler deals with it.
-                try {
-                    listener.onResponse(result);
-                } catch (Exception e) {
-                    // listener.onResponse threw before consuming the buffer; release it so the
-                    // breaker reservation does not outlive the failed delivery.
-                    try {
-                        result.close();
-                    } catch (Exception closeEx) {
-                        e.addSuppressed(closeEx);
-                    }
-                    throw e;
-                }
+                // Do NOT route a throw from listener.onResponse into onFailure or close result here —
+                // the leaf (StorageObject.readBytesAsync / AbstractMeteredStorageObject.deliverRead)
+                // owns closing DirectReadBuffer once on a failed handoff.
+                listener.onResponse(result);
             }
 
             @Override

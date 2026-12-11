@@ -485,4 +485,42 @@ public class ConcurrencyLimitedStorageObjectTests extends ESTestCase {
         assertEquals(0, limiter.holders());
         assertEquals(2, limiter.availablePermits());
     }
+
+    public void testLateResponseAfterStartFailureClosesBufferAndDoesNotDoubleComplete() {
+        ConcurrencyLimiter limiter = new ConcurrencyLimiter("s3", new ExternalSourceSettings.BlobStoreConcurrency(2, false));
+        AtomicReference<ActionListener<DirectReadBuffer>> captured = new AtomicReference<>();
+        StorageObject delegate = mock(StorageObject.class);
+        when(delegate.path()).thenReturn(StoragePath.of("s3://bucket/late"));
+        doAnswer(inv -> {
+            captured.set(inv.getArgument(4));
+            throw new RuntimeException("start boom");
+        }).when(delegate).startReadBytesAsync(anyLong(), anyLong(), any(), any(), any());
+
+        ConcurrencyLimitedStorageObject obj = new ConcurrencyLimitedStorageObject(delegate, limiter);
+        AtomicInteger responses = new AtomicInteger();
+        AtomicInteger failures = new AtomicInteger();
+        obj.startReadBytesAsync(0, 4, FACTORY, Runnable::run, new ActionListener<>() {
+            @Override
+            public void onResponse(DirectReadBuffer result) {
+                responses.incrementAndGet();
+            }
+
+            @Override
+            public void onFailure(Exception e) {
+                failures.incrementAndGet();
+            }
+        });
+        assertEquals(1, failures.get());
+        assertEquals(0, responses.get());
+        assertEquals(0, limiter.holders());
+        assertEquals(2, limiter.availablePermits());
+
+        AtomicInteger lateBufferCloses = new AtomicInteger();
+        DirectReadBuffer lateBuffer = new DirectReadBuffer(ByteBuffer.allocate(4), lateBufferCloses::incrementAndGet);
+        captured.get().onResponse(lateBuffer);
+        assertEquals("late response after terminal failure must dispose buffer once", 1, lateBufferCloses.get());
+        assertEquals("late response must not fire listener.onResponse", 0, responses.get());
+        assertEquals(0, limiter.holders());
+        assertEquals(2, limiter.availablePermits());
+    }
 }

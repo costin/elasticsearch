@@ -11,6 +11,8 @@ import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.core.Releasable;
+import org.elasticsearch.logging.LogManager;
+import org.elasticsearch.logging.Logger;
 import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.xpack.esql.datasources.spi.DirectBufferFactory;
 import org.elasticsearch.xpack.esql.datasources.spi.DirectReadBuffer;
@@ -38,6 +40,8 @@ import java.util.function.BooleanSupplier;
  * For stream-returning methods, the permit is released when the stream is closed.
  */
 class ConcurrencyLimitedStorageObject implements StorageObject, ResumeBypassingStorageObject {
+
+    private static final Logger logger = LogManager.getLogger(ConcurrencyLimitedStorageObject.class);
 
     private final StorageObject delegate;
     private final ConcurrencyLimiter limiter;
@@ -196,8 +200,8 @@ class ConcurrencyLimitedStorageObject implements StorageObject, ResumeBypassingS
     }
 
     /**
-     * {@code barge}: untimed {@link ConcurrencyLimiter#tryAcquire()} so a retry continuation never
-     * parks. A miss is {@link ConcurrencyLimiter.PermitMissException}; the retry layer waits on
+     * {@code barge}: untimed {@link ConcurrencyLimiter#tryAcquireAsync()} so a retry continuation
+     * never parks. A miss is {@link ConcurrencyLimiter.PermitMissException}; the retry layer waits on
      * {@link #admissionWaitTimeoutMs()} without burning a storage attempt. Permit is not held
      * across attempts; the next hop acquires again. First-attempt async uses a permit ticket.
      */
@@ -218,7 +222,7 @@ class ConcurrencyLimitedStorageObject implements StorageObject, ResumeBypassingS
         boolean countGets = scope != null && scope.countGets;
         BooleanSupplier cancel = StorageRetryCancellation.current() == null ? () -> false : StorageRetryCancellation.current();
         AtomicBoolean cancelled = new AtomicBoolean();
-        AsyncPermitGuard guard = new AsyncPermitGuard();
+        AsyncPermitGuard guard = new AsyncPermitGuard(true);
         AtomicReference<Releasable> getHandle = new AtomicReference<>();
         SubscribableListener<Void> ticket = limiter.acquireAsync(() -> cancelled.get() || cancel.getAsBoolean(), executor);
         ticket.addListener(new ActionListener<>() {
@@ -268,12 +272,12 @@ class ConcurrencyLimitedStorageObject implements StorageObject, ResumeBypassingS
         ActionListener<DirectReadBuffer> listener
     ) {
         try {
-            limiter.acquireBargeChecked();
+            limiter.acquireAsyncBargeChecked();
         } catch (Exception e) {
             listener.onFailure(e);
             return () -> {};
         }
-        AsyncPermitGuard guard = new AsyncPermitGuard();
+        AsyncPermitGuard guard = new AsyncPermitGuard(true);
         try {
             return delegate.startReadBytesAsync(position, length, factory, executor, new ActionListener<>() {
                 @Override
@@ -338,19 +342,36 @@ class ConcurrencyLimitedStorageObject implements StorageObject, ResumeBypassingS
     }
 
     private final class AsyncPermitGuard {
+        private final boolean asyncPermit;
         private final AtomicBoolean permitReleased = new AtomicBoolean();
         private final AtomicBoolean terminal = new AtomicBoolean();
 
+        private AsyncPermitGuard(boolean asyncPermit) {
+            this.asyncPermit = asyncPermit;
+        }
+
         void releaseOnce() {
             if (permitReleased.compareAndSet(false, true)) {
-                limiter.release();
+                if (asyncPermit) {
+                    limiter.releaseAsync();
+                } else {
+                    limiter.release();
+                }
             }
         }
 
         <T> void complete(ActionListener<T> listener, T result) {
             releaseOnce();
-            boolean first = terminal.compareAndSet(false, true);
-            assert first : "listener already completed";
+            if (terminal.compareAndSet(false, true) == false) {
+                if (result instanceof Releasable releasable) {
+                    try {
+                        releasable.close();
+                    } catch (Exception e) {
+                        logger.warn("failed to close late DirectReadBuffer after terminal completion", e);
+                    }
+                }
+                return;
+            }
             listener.onResponse(result);
         }
 
@@ -385,7 +406,7 @@ class ConcurrencyLimitedStorageObject implements StorageObject, ResumeBypassingS
             listener.onFailure(e);
             return;
         }
-        AsyncPermitGuard guard = new AsyncPermitGuard();
+        AsyncPermitGuard guard = new AsyncPermitGuard(false);
         try {
             // Raw ActionListener (see overload above) so a throw from listener.onResponse does
             // not get auto-routed and double-release the permit / double-fire the listener.

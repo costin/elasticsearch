@@ -968,12 +968,12 @@ public class ConcurrencyBudgetAllocatorTests extends ESTestCase {
     }
 
     /**
-     * Stage 5 limiter-policy test for the 12-slot mixed-query scenario: P holds 5 async GETs
-     * (admitted by Stage 5's 6-slot per-query async share vs main's 3-slot per-source cap)
+     * Stage 6 V2 limiter-policy test for the 12-slot mixed-query scenario: P holds 5 async GETs
+     * (admitted by the 6-slot per-query async share vs main's 3-slot per-source cap)
      * while Q2's streams X, Y, Z hold 7 sync slots. A 6th async GET on P queues in
-     * ConcurrencyLimiter alongside Z's 2nd stream. While Z is unaged, P's queued async ticket
-     * gets released permits; once Z ages past half of acquireTimeoutMs, barging is blocked and
-     * the next async completion grants Z directly even as P continuously refills asyncWaiters.
+     * ConcurrencyLimiter alongside Z's 2nd stream parked on the fair semaphore. Because a sync
+     * waiter is queued, the first async completion yields directly to the semaphore and wakes Z
+     * immediately even as P continuously refills acquireAsync.
      */
     public void testAsyncShareDoesNotStarveSyncStreamOnLimiter() throws Exception {
         int totalSlots = 12;
@@ -1066,24 +1066,16 @@ public class ConcurrencyBudgetAllocatorTests extends ESTestCase {
             }, "sync-stream-z-opener");
             syncOpener.start();
             assertTrue(syncWaitStarted.await(5, TimeUnit.SECONDS));
-            assertEquals(1, limiter.syncWaiterCount());
             Thread zThread = syncOpener;
             assertBusy(() -> assertEquals(Thread.State.TIMED_WAITING, zThread.getState()));
 
-            // Unaged sync yields to P's queued async ticket; Z stays parked.
-            gatedP.completeOneHeldAsync();
-            assertEquals(1, limiter.syncWaiterCount());
-            assertEquals(1, limiter.asyncWaiterCount());
-            assertNull(zStream.get());
-
-            // Once Z ages past half of acquireTimeoutMs, barging is blocked and the next
-            // completion grants Z even while P continuously refills limiter.asyncWaiters.
-            limiter.ageSyncWaiters(20_000L);
-            assertFalse(limiter.tryAcquire());
+            // With a sync waiter parked on the fair semaphore, async barge declines and the very
+            // first async completion yields directly to the semaphore and wakes Z promptly.
+            assertFalse(limiter.tryAcquireAsync());
             gatedP.completeOneHeldAsync();
 
-            syncOpener.join(5_000);
-            assertFalse("sync opener should finish once aged", syncOpener.isAlive());
+            syncOpener.join(1_000);
+            assertFalse("sync opener should finish on first async release without aging", syncOpener.isAlive());
             if (zStream.get() != null) {
                 openStreams.add(zStream.get());
             }

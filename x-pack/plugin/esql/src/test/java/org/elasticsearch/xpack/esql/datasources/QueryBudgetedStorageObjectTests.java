@@ -37,8 +37,10 @@ import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
@@ -485,5 +487,93 @@ public class QueryBudgetedStorageObjectTests extends ESTestCase {
         }
         assertEquals(2, limiter.availablePermits());
         assertEquals(0, budget.inFlight());
+    }
+
+    public void testInlineFailingCallbackDoesNotDoubleRefundBudgetPermit() throws Exception {
+        QueryConcurrencyBudget budget = new QueryConcurrencyBudget(2, 5_000L, null);
+        budget.acquire(); // unrelated active hold
+        byte[] payload = "abcdefgh".getBytes(StandardCharsets.UTF_8);
+        StorageObject delegate = new ByteArrayStorageObject(StoragePath.of("s3://bucket/inline"), payload, 0, payload.length);
+        QueryBudgetedStorageObject budgeted = new QueryBudgetedStorageObject(delegate, budget);
+
+        // 1. Barging startReadBytesAsync overload with inline executor (StorageObject default)
+        AtomicInteger bargeFailures = new AtomicInteger();
+        RuntimeException bargeBoom = expectThrows(
+            RuntimeException.class,
+            () -> budgeted.startReadBytesAsync(0, 4, FACTORY, Runnable::run, new ActionListener<>() {
+                @Override
+                public void onResponse(DirectReadBuffer buf) {
+                    throw new RuntimeException("inline barge callback boom");
+                }
+
+                @Override
+                public void onFailure(Exception e) {
+                    bargeFailures.incrementAndGet();
+                }
+            }, true)
+        );
+        assertThat(bargeBoom.getMessage(), containsString("inline barge callback boom"));
+        assertEquals(0, bargeFailures.get());
+        assertEquals("unrelated hold must stay accounted for", 1, budget.inFlight());
+
+        // 2. ByteBuffer readBytesAsync overload with inline executor (StorageObject catches and invokes onFailure)
+        AtomicInteger bufferResponses = new AtomicInteger();
+        AtomicInteger bufferFailures = new AtomicInteger();
+        budgeted.readBytesAsync(0, ByteBuffer.allocate(4), Runnable::run, new ActionListener<>() {
+            @Override
+            public void onResponse(Integer read) {
+                bufferResponses.incrementAndGet();
+                throw new RuntimeException("inline buffer callback boom");
+            }
+
+            @Override
+            public void onFailure(Exception e) {
+                bufferFailures.incrementAndGet();
+            }
+        });
+        assertEquals(1, bufferResponses.get());
+        assertEquals(0, bufferFailures.get());
+        assertEquals("unrelated hold must stay accounted for", 1, budget.inFlight());
+
+        budget.release();
+        assertEquals(0, budget.inFlight());
+    }
+
+    public void testInlineFailingCallbackClosesDirectReadBufferOnceAcrossWrappersAndLeaf() {
+        ConcurrencyLimiter limiter = new ConcurrencyLimiter("s3", new ExternalSourceSettings.BlobStoreConcurrency(2, false), 5_000L);
+        QueryConcurrencyBudget budget = new QueryConcurrencyBudget(2, 5_000L, null);
+        byte[] payload = "abcdefgh".getBytes(StandardCharsets.UTF_8);
+        StorageObject leaf = new ByteArrayStorageObject(StoragePath.of("s3://bucket/wrap"), payload, 0, payload.length);
+        StorageObject wrapped = new QueryBudgetedStorageObject(
+            new RetryableStorageObject(new ConcurrencyLimitedStorageObject(leaf, limiter), RetryPolicy.NONE),
+            budget
+        );
+        AtomicInteger bufferCloses = new AtomicInteger();
+        DirectBufferFactory trackingFactory = len -> new DirectReadBuffer(ByteBuffer.allocate(len), bufferCloses::incrementAndGet);
+
+        for (boolean barge : new boolean[] { false, true }) {
+            bufferCloses.set(0);
+            AtomicInteger failures = new AtomicInteger();
+            Throwable boom = expectThrows(
+                Throwable.class,
+                () -> wrapped.startReadBytesAsync(0, 4, trackingFactory, Runnable::run, new ActionListener<>() {
+                    @Override
+                    public void onResponse(DirectReadBuffer buf) {
+                        throw new RuntimeException("consumer boom");
+                    }
+
+                    @Override
+                    public void onFailure(Exception e) {
+                        failures.incrementAndGet();
+                    }
+                }, barge)
+            );
+            assertThat(boom.toString(), containsString("consumer boom"));
+            assertEquals("consumer failure after onResponse must not invoke onFailure", 0, failures.get());
+            assertEquals("leaf owns failed-handoff close once (barge=" + barge + ")", 1, bufferCloses.get());
+            assertEquals(0, budget.inFlight());
+            assertEquals(0, limiter.holders());
+            assertEquals(2, limiter.availablePermits());
+        }
     }
 }

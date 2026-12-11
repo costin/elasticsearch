@@ -544,14 +544,14 @@ public class AdmissionStallWatchdogTests extends ESTestCase {
         CountDownLatch grants = new CountDownLatch(2);
         limiter.acquireAsync(() -> false, Runnable::run).addListener(ActionListener.wrap(unused -> {
             grants.countDown();
-            limiter.release();
+            limiter.releaseAsync();
         }, e -> grants.countDown()));
         assertBusy(() -> assertEquals(1, limiter.asyncWaiterCount()));
         limiter.release();
         assertEquals(0, limiter.holders());
         limiter.acquireAsync(() -> false, Runnable::run).addListener(ActionListener.wrap(unused -> {
             grants.countDown();
-            limiter.release();
+            limiter.releaseAsync();
         }, e -> grants.countDown()));
         assertBusy(() -> assertEquals(1, limiter.asyncWaiterCount()));
         clock.addAndGet(TimeUnit.SECONDS.toNanos(16));

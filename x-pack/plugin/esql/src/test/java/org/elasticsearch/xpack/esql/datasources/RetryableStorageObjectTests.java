@@ -290,9 +290,9 @@ public class RetryableStorageObjectTests extends ESTestCase {
             }
 
             @Override
-            boolean tryAcquire() {
+            boolean tryAcquireAsync() {
                 tryAcquireThreads.add(Thread.currentThread().getName());
-                return super.tryAcquire();
+                return super.tryAcquireAsync();
             }
         };
         AtomicInteger attempts = new AtomicInteger();

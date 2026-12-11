@@ -9,18 +9,24 @@ package org.elasticsearch.xpack.esql.datasources;
 
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
+import org.elasticsearch.core.Releasable;
 import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.AdmissionTracker;
+import org.elasticsearch.xpack.esql.datasources.spi.DirectBufferFactory;
+import org.elasticsearch.xpack.esql.datasources.spi.DirectReadBuffer;
+import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 
 import java.io.InputStream;
 import java.nio.ByteBuffer;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -28,7 +34,6 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
-import java.util.function.Consumer;
 
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.instanceOf;
@@ -44,8 +49,10 @@ public class AsyncConcurrencyLimiterTests extends ESTestCase {
         }));
         assertTrue(done.await(5, TimeUnit.SECONDS));
         assertEquals(1, limiter.availablePermits());
-        limiter.release();
+        assertEquals(1, limiter.asyncInFlight());
+        limiter.releaseAsync();
         assertEquals(2, limiter.availablePermits());
+        assertEquals(0, limiter.asyncInFlight());
     }
 
     public void testThrowingExecutorStillDeliversGrantInline() throws Exception {
@@ -61,7 +68,7 @@ public class AsyncConcurrencyLimiterTests extends ESTestCase {
         assertTrue(granted.await(5, TimeUnit.SECONDS));
         assertEquals(0, limiter.availablePermits());
         assertEquals(0, limiter.asyncWaiterCount());
-        limiter.release();
+        limiter.releaseAsync();
         assertEquals(1, limiter.availablePermits());
     }
 
@@ -75,7 +82,7 @@ public class AsyncConcurrencyLimiterTests extends ESTestCase {
             int id = i;
             limiter.acquireAsync(() -> false, Runnable::run).addListener(ActionListener.wrap(unused -> {
                 order.add(id);
-                limiter.release();
+                limiter.releaseAsync();
                 allGranted.countDown();
             }, e -> allGranted.countDown()));
         }
@@ -122,7 +129,7 @@ public class AsyncConcurrencyLimiterTests extends ESTestCase {
         limiter.release();
         assertTrue(granted.await(5, TimeUnit.SECONDS));
         assertEquals(releaser, grantThread.get());
-        limiter.release();
+        limiter.releaseAsync();
     }
 
     public void testGrantProgressWhenIoPoolBlockedInAcquire() throws Exception {
@@ -135,7 +142,7 @@ public class AsyncConcurrencyLimiterTests extends ESTestCase {
             AtomicReference<Exception> asyncError = new AtomicReference<>();
             for (int i = 0; i < 2; i++) {
                 limiter.acquireAsync(() -> false, pool).addListener(ActionListener.wrap(unused -> {
-                    limiter.release();
+                    limiter.releaseAsync();
                     asyncGranted.countDown();
                 }, e -> {
                     asyncError.set(e);
@@ -204,7 +211,7 @@ public class AsyncConcurrencyLimiterTests extends ESTestCase {
         limiter.resumeGrantDelivery();
         assertTrue(granted.await(5, TimeUnit.SECONDS));
         assertEquals(1, limiter.holders());
-        limiter.release();
+        limiter.releaseAsync();
         assertEquals(0, limiter.holders());
         assertEquals(1, limiter.availablePermits());
     }
@@ -218,7 +225,7 @@ public class AsyncConcurrencyLimiterTests extends ESTestCase {
         for (int i = 0; i < n; i++) {
             limiter.acquireAsync(() -> false, Runnable::run).addListener(ActionListener.wrap(unused -> {
                 maxDepth.accumulateAndGet(Thread.currentThread().getStackTrace().length, Math::max);
-                limiter.release();
+                limiter.releaseAsync();
                 all.countDown();
             }, e -> all.countDown()));
         }
@@ -256,13 +263,13 @@ public class AsyncConcurrencyLimiterTests extends ESTestCase {
             } catch (Exception e) {
                 failed.set(e);
             } finally {
-                limiter.release();
+                limiter.releaseAsync();
                 done.countDown();
             }
         }, e -> { throw new AssertionError(e); }));
         limiter.release();
         assertTrue(done.await(5, TimeUnit.SECONDS));
-        assertThat(failed.get(), instanceOf(java.util.concurrent.TimeoutException.class));
+        assertThat(failed.get(), instanceOf(TimeoutException.class));
         assertThat(failed.get().getMessage(), containsString("grant continuation"));
     }
 
@@ -324,145 +331,6 @@ public class AsyncConcurrencyLimiterTests extends ESTestCase {
         ConcurrencyLimiter.UNLIMITED.acquireAsync(() -> false, Runnable::run)
             .addListener(ActionListener.wrap(unused -> done.countDown(), e -> done.countDown()));
         assertTrue(done.await(5, TimeUnit.SECONDS));
-    }
-
-    public void testBargeCannotStealPermitReservedForAgedSyncWaiter() throws Exception {
-        CountDownLatch waitStarted = new CountDownLatch(1);
-        ConcurrencyLimiter limiter = new ConcurrencyLimiter(
-            "s3",
-            new ExternalSourceSettings.BlobStoreConcurrency(1, false),
-            30_000L,
-            trackerOnWait(waitStarted)
-        );
-        limiter.acquire();
-
-        CountDownLatch syncGranted = new CountDownLatch(1);
-        CountDownLatch releaseSync = new CountDownLatch(1);
-        AtomicReference<Throwable> syncError = new AtomicReference<>();
-        Thread syncWaiter = new Thread(() -> {
-            try {
-                limiter.acquire();
-                syncGranted.countDown();
-                assertTrue(releaseSync.await(5, TimeUnit.SECONDS));
-                limiter.release();
-            } catch (Throwable t) {
-                syncError.set(t);
-            }
-        }, "aged-sync-waiter");
-        try {
-            syncWaiter.start();
-            assertTrue(waitStarted.await(5, TimeUnit.SECONDS));
-            assertEquals(1, limiter.syncWaiterCount());
-            assertBusy(() -> assertEquals(Thread.State.TIMED_WAITING, syncWaiter.getState()));
-
-            limiter.ageSyncWaiters(20_000L);
-            assertFalse("barge must decline while aged sync waiter is due", limiter.tryAcquire());
-
-            // Release transfers the permit directly to the aged sync waiter without opening a barge window.
-            limiter.release();
-            assertFalse("barge must not steal handed-off permit", limiter.tryAcquire());
-            assertTrue(syncGranted.await(5, TimeUnit.SECONDS));
-            assertFalse("barge must still decline while sync holder is active", limiter.tryAcquire());
-
-            releaseSync.countDown();
-            syncWaiter.join(5_000);
-            assertFalse(syncWaiter.isAlive());
-            assertNull(syncError.get());
-        } finally {
-            releaseSync.countDown();
-            syncWaiter.interrupt();
-            syncWaiter.join(5_000);
-        }
-        assertEquals(0, limiter.holders());
-        assertEquals(1, limiter.availablePermits());
-    }
-
-    public void testSustainedAgedSyncQueueDoesNotStarveAsyncWaiter() throws Exception {
-        AtomicInteger waitCount = new AtomicInteger();
-        ConcurrencyLimiter limiter = new ConcurrencyLimiter(
-            "s3",
-            new ExternalSourceSettings.BlobStoreConcurrency(1, false),
-            30_000L,
-            trackerOnWait(waitCount)
-        );
-        limiter.acquire();
-        List<String> order = new CopyOnWriteArrayList<>();
-        Thread[] syncWaiters = parkSyncWaiters(limiter, waitCount, 3, "S", order);
-        try {
-            limiter.ageSyncWaiters(20_000L);
-            CountDownLatch asyncDone = queueAsyncWaiters(limiter, 1, order);
-            assertEquals(1, limiter.asyncWaiterCount());
-
-            limiter.release();
-            assertTrue("async ticket must progress despite sustained aged sync backlog", asyncDone.await(5, TimeUnit.SECONDS));
-            joinAll(syncWaiters);
-            assertEquals(List.of("S1", "A1", "S2", "S3"), order);
-        } finally {
-            cleanupWaiters(syncWaiters);
-        }
-        assertEquals(0, limiter.holders());
-        assertEquals(1, limiter.availablePermits());
-    }
-
-    public void testAgedSyncAndAsyncAlternateOneForOneAndUnagedYields() throws Exception {
-        // 1. Unaged sync waiter yields to queued async tickets.
-        AtomicInteger yieldWaitCount = new AtomicInteger();
-        ConcurrencyLimiter yieldLimiter = new ConcurrencyLimiter(
-            "s3",
-            new ExternalSourceSettings.BlobStoreConcurrency(1, false),
-            30_000L,
-            trackerOnWait(yieldWaitCount)
-        );
-        yieldLimiter.acquire();
-        List<String> yieldOrder = new CopyOnWriteArrayList<>();
-        Thread[] unagedWaiters = parkSyncWaiters(yieldLimiter, yieldWaitCount, 1, "U", yieldOrder);
-        try {
-            CountDownLatch asyncDone = queueAsyncWaiters(yieldLimiter, 2, yieldOrder);
-            assertEquals(2, yieldLimiter.asyncWaiterCount());
-
-            yieldLimiter.release();
-            assertTrue(asyncDone.await(5, TimeUnit.SECONDS));
-            joinAll(unagedWaiters);
-            assertEquals(List.of("A1", "A2", "U1"), yieldOrder);
-        } finally {
-            cleanupWaiters(unagedWaiters);
-        }
-        assertEquals(0, yieldLimiter.holders());
-        assertEquals(1, yieldLimiter.availablePermits());
-
-        // 2. Once aged past half-timeout, sync and async alternate strictly 1-for-1.
-        AtomicInteger altWaitCount = new AtomicInteger();
-        ConcurrencyLimiter altLimiter = new ConcurrencyLimiter(
-            "s3",
-            new ExternalSourceSettings.BlobStoreConcurrency(1, false),
-            30_000L,
-            trackerOnWait(altWaitCount)
-        );
-        altLimiter.acquire();
-        List<String> altOrder = new CopyOnWriteArrayList<>();
-        Thread[] syncWaiters = parkSyncWaiters(altLimiter, altWaitCount, 3, "S", altOrder);
-        try {
-            altLimiter.ageSyncWaiters(20_000L);
-            CountDownLatch asyncDone = queueAsyncWaiters(altLimiter, 3, altOrder);
-            assertEquals(3, altLimiter.asyncWaiterCount());
-
-            altLimiter.release();
-            assertTrue(asyncDone.await(5, TimeUnit.SECONDS));
-            joinAll(syncWaiters);
-            assertEquals(List.of("S1", "A1", "S2", "A2", "S3", "A3"), altOrder);
-        } finally {
-            cleanupWaiters(syncWaiters);
-        }
-        assertEquals(0, altLimiter.holders());
-        assertEquals(1, altLimiter.availablePermits());
-    }
-
-    public void testTimeoutAfterGrantRefundsPermitToQueuedAsyncWaiter() throws Exception {
-        assertGrantRefundsOnTermination(true);
-    }
-
-    public void testInterruptAfterGrantRefundsPermitToQueuedAsyncWaiter() throws Exception {
-        assertGrantRefundsOnTermination(false);
     }
 
     public void testPreInterruptedUncontendedAcquireReachesNoDelegateAndConsumesNoPermit() throws Exception {
@@ -564,7 +432,6 @@ public class AsyncConcurrencyLimiterTests extends ESTestCase {
         try {
             syncWaiter.start();
             assertTrue(syncWaitStarted.await(5, TimeUnit.SECONDS));
-            assertEquals(1, limiter.syncWaiterCount());
             assertBusy(() -> assertEquals(Thread.State.TIMED_WAITING, syncWaiter.getState()));
 
             // Original permit stays held and sync remains parked, yet cancelled ticket was delivered.
@@ -585,65 +452,7 @@ public class AsyncConcurrencyLimiterTests extends ESTestCase {
         assertEquals(1, limiter.availablePermits());
     }
 
-    public void testExpiredSyncHeadSkippedOnReleaseAndGrantsAsyncWaiter() throws Exception {
-        CountDownLatch waitStarted = new CountDownLatch(1);
-        ConcurrencyLimiter limiter = new ConcurrencyLimiter(
-            "s3",
-            new ExternalSourceSettings.BlobStoreConcurrency(1, false),
-            30_000L,
-            trackerOnWait(waitStarted)
-        );
-        limiter.acquire();
-
-        AtomicReference<Throwable> syncFailure = new AtomicReference<>();
-        Thread syncWaiter = new Thread(() -> {
-            try {
-                limiter.acquire();
-                fail("expected TimeoutException for expired sync waiter");
-            } catch (Throwable t) {
-                syncFailure.set(t);
-            }
-        }, "expired-sync-head");
-        try {
-            syncWaiter.start();
-            assertTrue(waitStarted.await(5, TimeUnit.SECONDS));
-            assertEquals(1, limiter.syncWaiterCount());
-            assertBusy(() -> assertEquals(Thread.State.TIMED_WAITING, syncWaiter.getState()));
-
-            CountDownLatch asyncGranted = new CountDownLatch(1);
-            limiter.acquireAsync(() -> false, Runnable::run).addListener(ActionListener.wrap(unused -> asyncGranted.countDown(), e -> {
-                throw new AssertionError(e);
-            }));
-            assertEquals(1, limiter.asyncWaiterCount());
-
-            limiter.ageSyncWaiters(20_000L);
-            limiter.expireSyncWaiters();
-
-            AtomicBoolean syncGrantedDuringRelease = new AtomicBoolean();
-            limiter.onSyncGrantForTest = () -> syncGrantedDuringRelease.set(true);
-
-            limiter.release();
-            assertFalse("expired sync head must not reserve permit", syncGrantedDuringRelease.get());
-            assertTrue("release must skip expired sync head and grant async waiter", asyncGranted.await(5, TimeUnit.SECONDS));
-            assertEquals(1, limiter.holders());
-            assertEquals(0, limiter.availablePermits());
-
-            syncWaiter.join(5_000);
-            assertFalse(syncWaiter.isAlive());
-            assertThat(syncFailure.get(), instanceOf(TimeoutException.class));
-
-            limiter.release();
-        } finally {
-            limiter.onSyncGrantForTest = null;
-            syncWaiter.interrupt();
-            syncWaiter.join(5_000);
-        }
-        assertEquals(0, limiter.holders());
-        assertEquals(1, limiter.availablePermits());
-    }
-
-    public void testExceptionInCancelSupplierAndTrackerDuringRefundDoesNotWedgeLimiter() throws Exception {
-        CountDownLatch syncWaitStarted = new CountDownLatch(1);
+    public void testThrowingTrackerWaitStartedDoesNotWedgeLimiter() throws Exception {
         AtomicInteger trackerCalls = new AtomicInteger();
         AdmissionTracker tracker = new AdmissionTracker() {
             @Override
@@ -651,9 +460,6 @@ public class AsyncConcurrencyLimiterTests extends ESTestCase {
                 int call = trackerCalls.incrementAndGet();
                 if ("throwing-tracker-sync".equals(waiter)) {
                     throw new IllegalStateException("tracker boom #" + call);
-                }
-                if ("refund-sync-waiter".equals(waiter)) {
-                    syncWaitStarted.countDown();
                 }
                 return AdmissionTracker.NOOP_WAIT;
             }
@@ -664,65 +470,6 @@ public class AsyncConcurrencyLimiterTests extends ESTestCase {
             30_000L,
             tracker
         );
-        limiter.acquire();
-
-        // 1. Throwing cancel supplier during sync timeout-after-grant refund still unlocks and dispatches healthy ticket.
-        AtomicReference<Throwable> syncFailure = new AtomicReference<>();
-        Thread syncWaiter = new Thread(() -> {
-            try {
-                limiter.acquire();
-                fail("expected TimeoutException");
-            } catch (Throwable t) {
-                syncFailure.set(t);
-            }
-        }, "refund-sync-waiter");
-        try {
-            syncWaiter.start();
-            assertTrue(syncWaitStarted.await(5, TimeUnit.SECONDS));
-            assertEquals(1, limiter.syncWaiterCount());
-            assertBusy(() -> assertEquals(Thread.State.TIMED_WAITING, syncWaiter.getState()));
-            limiter.ageSyncWaiters(20_000L);
-
-            AtomicBoolean armPoison = new AtomicBoolean();
-            CountDownLatch poisonFailed = new CountDownLatch(1);
-            AtomicReference<Exception> poisonError = new AtomicReference<>();
-            limiter.acquireAsync(() -> {
-                if (armPoison.get()) {
-                    throw new IllegalStateException("cancel supplier boom");
-                }
-                return false;
-            }, Runnable::run).addListener(ActionListener.wrap(unused -> fail("poison ticket should fail"), e -> {
-                poisonError.set(e);
-                poisonFailed.countDown();
-            }));
-
-            CountDownLatch healthyGranted = new CountDownLatch(1);
-            limiter.acquireAsync(() -> false, Runnable::run).addListener(ActionListener.wrap(unused -> {
-                healthyGranted.countDown();
-                limiter.release();
-            }, e -> { throw new AssertionError(e); }));
-
-            limiter.onSyncGrantForTest = () -> {
-                limiter.onSyncGrantForTest = null;
-                armPoison.set(true);
-                limiter.expireSyncWaiters();
-            };
-
-            limiter.release();
-            syncWaiter.join(5_000);
-            assertFalse(syncWaiter.isAlive());
-            assertThat(syncFailure.get(), instanceOf(TimeoutException.class));
-            assertTrue(armPoison.get());
-            assertTrue(poisonFailed.await(5, TimeUnit.SECONDS));
-            assertThat(poisonError.get(), instanceOf(IllegalStateException.class));
-            assertTrue("healthy async ticket must still receive refunded permit", healthyGranted.await(5, TimeUnit.SECONDS));
-        } finally {
-            limiter.onSyncGrantForTest = null;
-            syncWaiter.interrupt();
-            syncWaiter.join(5_000);
-        }
-
-        // 2. Throwing waitStarted leaves lock unlocked; subsequent release/acquire from another thread succeeds.
         limiter.acquire();
         AtomicReference<Throwable> trackerErr = new AtomicReference<>();
         Thread badTrackerThread = new Thread(() -> {
@@ -759,71 +506,6 @@ public class AsyncConcurrencyLimiterTests extends ESTestCase {
         }
         assertEquals(0, limiter.holders());
         assertEquals(1, limiter.availablePermits());
-    }
-
-    public void testRepeatedCancelBatchesDoNotBypassSyncDeadlineOrStarveHandoff() throws Exception {
-        // 1. Pre-existing cancelled ticket triggers replenishment on initial drain while holder stays active:
-        // the sync waiter is already queued, ages, and wins aged handoff ahead of a live async ticket.
-        ConcurrencyLimiter handoffLimiter = new ConcurrencyLimiter(
-            "s3",
-            new ExternalSourceSettings.BlobStoreConcurrency(1, false),
-            30_000L
-        );
-        handoffLimiter.acquire();
-
-        AtomicBoolean cancel1 = new AtomicBoolean();
-        AtomicBoolean cancel2 = new AtomicBoolean();
-        AtomicInteger syncCountDuringDrain = new AtomicInteger(-1);
-        List<String> order = new CopyOnWriteArrayList<>();
-        CountDownLatch replenishmentRan = new CountDownLatch(1);
-
-        handoffLimiter.acquireAsync(cancel1::get, Runnable::run).addListener(ActionListener.wrap(unused -> fail("expected cancel"), e -> {
-            syncCountDuringDrain.set(handoffLimiter.syncWaiterCount());
-            handoffLimiter.acquireAsync(cancel2::get, Runnable::run)
-                .addListener(ActionListener.wrap(unused2 -> fail("expected cancel2"), e2 -> {}));
-            cancel2.set(true);
-            handoffLimiter.acquireAsync(() -> false, Runnable::run).addListener(ActionListener.wrap(unused2 -> {
-                order.add("async");
-                handoffLimiter.release();
-            }, err -> { throw new AssertionError(err); }));
-            handoffLimiter.ageSyncWaiters(20_000L);
-            replenishmentRan.countDown();
-            handoffLimiter.release();
-        }));
-        cancel1.set(true);
-
-        handoffLimiter.acquire();
-        order.add("sync");
-        handoffLimiter.release();
-        assertTrue(replenishmentRan.await(5, TimeUnit.SECONDS));
-        assertBusy(() -> assertEquals(2, order.size()));
-        assertEquals("sync waiter must be registered before draining initial cancellations", 1, syncCountDuringDrain.get());
-        assertEquals(List.of("sync", "async"), order);
-        assertEquals(0, handoffLimiter.holders());
-        assertEquals(1, handoffLimiter.availablePermits());
-
-        // 2. Repeated cancellation replenishment past sync deadline must still time out rather than take a late free slot.
-        ConcurrencyLimiter deadlineLimiter = new ConcurrencyLimiter("s3", new ExternalSourceSettings.BlobStoreConcurrency(1, false), 50L);
-        deadlineLimiter.acquire();
-
-        AtomicBoolean dCancel1 = new AtomicBoolean();
-        AtomicBoolean dCancel2 = new AtomicBoolean();
-        deadlineLimiter.acquireAsync(dCancel1::get, Runnable::run).addListener(ActionListener.wrap(unused -> fail("expected cancel"), e -> {
-            deadlineLimiter.acquireAsync(dCancel2::get, Runnable::run)
-                .addListener(ActionListener.wrap(unused2 -> fail("expected cancel2"), e2 -> {}));
-            dCancel2.set(true);
-            try {
-                Thread.sleep(70L);
-            } catch (InterruptedException ie) {
-                Thread.currentThread().interrupt();
-            }
-            deadlineLimiter.release();
-        }));
-        dCancel1.set(true);
-
-        expectThrows(TimeoutException.class, deadlineLimiter::acquire);
-        assertEquals(0, deadlineLimiter.holders());
-        assertEquals(1, deadlineLimiter.availablePermits());
     }
 
     public void testAsyncTrackerFailureDoesNotStrandPermitOrListener() throws Exception {
@@ -863,7 +545,7 @@ public class AsyncConcurrencyLimiterTests extends ESTestCase {
         CountDownLatch t2Granted = new CountDownLatch(1);
         cancelLimiter.acquireAsync(() -> false, Runnable::run).addListener(ActionListener.wrap(unused -> {
             t2Granted.countDown();
-            cancelLimiter.release();
+            cancelLimiter.releaseAsync();
         }, e -> { throw new AssertionError(e); }));
 
         cancel.set(true);
@@ -911,12 +593,12 @@ public class AsyncConcurrencyLimiterTests extends ESTestCase {
         CountDownLatch g1 = new CountDownLatch(1);
         grantLimiter.acquireAsync(() -> false, Runnable::run).addListener(ActionListener.wrap(unused -> {
             g1.countDown();
-            grantLimiter.release();
+            grantLimiter.releaseAsync();
         }, e -> { throw new AssertionError(e); }));
         CountDownLatch g2 = new CountDownLatch(1);
         grantLimiter.acquireAsync(() -> false, Runnable::run).addListener(ActionListener.wrap(unused -> {
             g2.countDown();
-            grantLimiter.release();
+            grantLimiter.releaseAsync();
         }, e -> { throw new AssertionError(e); }));
 
         grantLimiter.release();
@@ -926,160 +608,338 @@ public class AsyncConcurrencyLimiterTests extends ESTestCase {
         assertEquals(1, grantLimiter.availablePermits());
     }
 
-    public void testParkSyncWaitersCleanupJoinsStartedWorkersOnFailure() throws Exception {
-        AtomicInteger waitCount = new AtomicInteger();
+    /**
+     * Stage 6 V2 pure-async parity and dynamic cap flip: async alone can take all T slots, drops
+     * to A = max(1, T/2) while a sync waiter is queued (yielding on releaseAsync), and recovers
+     * back to T once sync drains.
+     */
+    public void testAsyncContendedCapAndLivenessUnderSyncWaiter() throws Exception {
+        int totalPermits = 4;
+        CountDownLatch syncWaitStarted = new CountDownLatch(1);
         ConcurrencyLimiter limiter = new ConcurrencyLimiter(
             "s3",
-            new ExternalSourceSettings.BlobStoreConcurrency(1, false),
-            30_000L,
-            new AdmissionTracker() {
-                @Override
-                public Wait waitStarted(String gate, String waiter) {
-                    if (waitCount.incrementAndGet() >= 2) {
-                        throw new IllegalStateException("forced park failure");
-                    }
-                    return AdmissionTracker.NOOP_WAIT;
-                }
-            }
+            new ExternalSourceSettings.BlobStoreConcurrency(totalPermits, false),
+            10_000L,
+            trackerOnWait(syncWaitStarted)
         );
+        assertEquals(2, limiter.asyncContendedCap());
+
+        // 1. Pure-async parity: all T=4 permits can be held concurrently when idle.
+        CountDownLatch fourGranted = new CountDownLatch(4);
+        for (int i = 0; i < 4; i++) {
+            limiter.acquireAsync(() -> false, Runnable::run).addListener(ActionListener.wrap(unused -> fourGranted.countDown(), e -> {
+                throw new AssertionError(e);
+            }));
+        }
+        assertTrue(fourGranted.await(5, TimeUnit.SECONDS));
+        assertEquals(4, limiter.asyncInFlight());
+        assertEquals(0, limiter.availablePermits());
+        for (int i = 0; i < 4; i++) {
+            limiter.releaseAsync();
+        }
+        assertEquals(0, limiter.asyncInFlight());
+        assertEquals(4, limiter.availablePermits());
+
+        // 2. Cap flip & liveness: 3 async active -> sync parks -> 4th async stops at A=2 ->
+        // first releaseAsync grants sync even with async waiting -> once sync leaves, 4th async
+        // unblocks and drains.
+        CountDownLatch threeGranted = new CountDownLatch(3);
+        for (int i = 0; i < 3; i++) {
+            limiter.acquireAsync(() -> false, Runnable::run).addListener(ActionListener.wrap(unused -> threeGranted.countDown(), e -> {
+                throw new AssertionError(e);
+            }));
+        }
+        assertTrue(threeGranted.await(5, TimeUnit.SECONDS));
+        assertEquals(3, limiter.asyncInFlight());
+        assertEquals(1, limiter.availablePermits());
+
+        // Sync parks on the 4th permit? First take the 4th permit synchronously, then park a 2nd sync waiter.
         limiter.acquire();
-        Thread[] started = new Thread[2];
-        expectThrows(AssertionError.class, () -> parkSyncWaiters(limiter, waitCount, 2, "P", new CopyOnWriteArrayList<>(), started));
-        assertNotNull("first worker should have started before second failed", started[0]);
-        for (Thread t : started) {
-            if (t != null) {
-                assertFalse("started worker must be joined on setup failure", t.isAlive());
-            }
-        }
-        limiter.release();
-    }
+        assertEquals(0, limiter.availablePermits());
 
-    private static Thread[] parkSyncWaiters(
-        ConcurrencyLimiter limiter,
-        AtomicInteger waitCount,
-        int count,
-        String prefix,
-        List<String> order
-    ) throws Exception {
-        return parkSyncWaiters(limiter, waitCount, count, prefix, order, new Thread[count]);
-    }
-
-    private static Thread[] parkSyncWaiters(
-        ConcurrencyLimiter limiter,
-        AtomicInteger waitCount,
-        int count,
-        String prefix,
-        List<String> order,
-        Thread[] threads
-    ) throws Exception {
-        boolean handoff = false;
-        try {
-            for (int i = 0; i < count; i++) {
-                String label = prefix + (i + 1);
-                int expected = waitCount.get() + 1;
-                Thread t = new Thread(() -> {
-                    try {
-                        limiter.acquire();
-                        order.add(label);
-                        limiter.release();
-                    } catch (Throwable ex) {
-                        order.add(label + ":" + ex.getClass().getSimpleName());
-                    }
-                }, "sync-waiter-" + label);
-                threads[i] = t;
-                t.start();
-                assertBusy(() -> assertEquals(expected, waitCount.get()));
-                assertBusy(() -> assertEquals(Thread.State.TIMED_WAITING, t.getState()));
-            }
-            handoff = true;
-            return threads;
-        } finally {
-            if (handoff == false) {
-                cleanupWaiters(threads);
-            }
-        }
-    }
-
-    private static CountDownLatch queueAsyncWaiters(ConcurrencyLimiter limiter, int count, List<String> order) {
-        CountDownLatch done = new CountDownLatch(count);
-        for (int i = 1; i <= count; i++) {
-            String label = "A" + i;
-            limiter.acquireAsync(() -> false, Runnable::run).addListener(ActionListener.wrap(unused -> {
-                order.add(label);
-                done.countDown();
-                limiter.release();
-            }, e -> done.countDown()));
-        }
-        return done;
-    }
-
-    private static void joinAll(Thread[] threads) throws InterruptedException {
-        for (Thread t : threads) {
-            t.join(5_000);
-            assertFalse(t.isAlive());
-        }
-    }
-
-    private static void cleanupWaiters(Thread[] threads) throws InterruptedException {
-        for (Thread t : threads) {
-            if (t != null && t.isAlive()) {
-                t.interrupt();
-                t.join(5_000);
-            }
-        }
-    }
-
-    private static void assertGrantRefundsOnTermination(boolean timeout) throws Exception {
-        CountDownLatch waitStarted = new CountDownLatch(1);
-        ConcurrencyLimiter limiter = new ConcurrencyLimiter(
-            "s3",
-            new ExternalSourceSettings.BlobStoreConcurrency(1, false),
-            30_000L,
-            trackerOnWait(waitStarted)
-        );
-        limiter.acquire();
-
-        AtomicReference<Throwable> syncFailure = new AtomicReference<>();
+        CountDownLatch syncGranted = new CountDownLatch(1);
+        CountDownLatch releaseSync = new CountDownLatch(1);
+        AtomicReference<Throwable> syncError = new AtomicReference<>();
         Thread syncWaiter = new Thread(() -> {
             try {
                 limiter.acquire();
-                fail("expected termination failure");
+                syncGranted.countDown();
+                assertTrue(releaseSync.await(5, TimeUnit.SECONDS));
+                limiter.release();
             } catch (Throwable t) {
-                syncFailure.set(t);
+                syncError.set(t);
             }
-        }, timeout ? "timeout-after-grant" : "interrupt-after-grant");
+        }, "v2-parked-sync");
+
         try {
             syncWaiter.start();
-            assertTrue(waitStarted.await(5, TimeUnit.SECONDS));
-            assertEquals(1, limiter.syncWaiterCount());
+            assertTrue(syncWaitStarted.await(5, TimeUnit.SECONDS));
             assertBusy(() -> assertEquals(Thread.State.TIMED_WAITING, syncWaiter.getState()));
-            limiter.ageSyncWaiters(20_000L);
 
-            CountDownLatch asyncGranted = new CountDownLatch(1);
-            limiter.acquireAsync(() -> false, Runnable::run).addListener(ActionListener.wrap(unused -> {
-                asyncGranted.countDown();
-                limiter.release();
-            }, e -> { throw new AssertionError(e); }));
+            // 4th async queues while sync is parked (asyncInFlight == 3 >= A == 2).
+            CountDownLatch blockedAsyncGranted = new CountDownLatch(1);
+            limiter.acquireAsync(() -> false, Runnable::run)
+                .addListener(ActionListener.wrap(unused -> blockedAsyncGranted.countDown(), e -> {
+                    throw new AssertionError(e);
+                }));
             assertEquals(1, limiter.asyncWaiterCount());
 
-            Consumer<Thread> trigger = timeout ? t -> limiter.expireSyncWaiters() : Thread::interrupt;
-            limiter.onSyncGrantForTest = () -> {
-                limiter.onSyncGrantForTest = null;
-                trigger.accept(syncWaiter);
-            };
+            // 1st releaseAsync yields directly to the parked sync waiter instead of granting the queued async waiter.
+            limiter.releaseAsync();
+            assertTrue("first releaseAsync must wake parked sync waiter", syncGranted.await(1, TimeUnit.SECONDS));
+            assertEquals(1, limiter.asyncWaiterCount());
+            assertEquals(2, limiter.asyncInFlight());
+            assertEquals(1, blockedAsyncGranted.getCount());
 
-            limiter.release();
+            // Now no sync waiter is queued (hasQueuedThreads == false), so the next releaseAsync
+            // transfers the slot to the waiting async ticket (asyncInFlight 2 -> 1 -> 2), keeping
+            // async <= T while sync holds 2 slots.
+            limiter.releaseAsync();
+            assertTrue("queued async waiter must grant once sync queue clears", blockedAsyncGranted.await(5, TimeUnit.SECONDS));
+            assertEquals(0, limiter.asyncWaiterCount());
+            assertEquals(2, limiter.asyncInFlight());
+
+            releaseSync.countDown();
             syncWaiter.join(5_000);
             assertFalse(syncWaiter.isAlive());
-            assertThat(syncFailure.get(), instanceOf(timeout ? TimeoutException.class : InterruptedException.class));
-            assertTrue("refunded permit must be dispatched to queued async waiter", asyncGranted.await(5, TimeUnit.SECONDS));
+            assertNull(syncError.get());
+
+            limiter.release(); // initial sync holder
+            // Drain remaining async holders (1 still active from step 2 + blockedAsyncGranted).
+            limiter.releaseAsync();
+            limiter.releaseAsync();
         } finally {
-            limiter.onSyncGrantForTest = null;
+            releaseSync.countDown();
             syncWaiter.interrupt();
             syncWaiter.join(5_000);
         }
+        assertEquals(0, limiter.asyncInFlight());
         assertEquals(0, limiter.holders());
-        assertEquals(1, limiter.availablePermits());
+        assertEquals(totalPermits, limiter.availablePermits());
+    }
+
+    /**
+     * Stage 6 V2 12-slot test: full T=12 async GETs when idle, queued async while sync is parked,
+     * and immediate sync wake on the first async release without waiting half the timeout.
+     */
+    public void testTwelveSlotAsyncSaturatesAndBoundedSyncWaitWakesOnFirstAsyncRelease() throws Exception {
+        int totalPermits = 12;
+        CountDownLatch syncWaitStarted = new CountDownLatch(1);
+        ConcurrencyLimiter limiter = new ConcurrencyLimiter(
+            "s3",
+            new ExternalSourceSettings.BlobStoreConcurrency(totalPermits, false),
+            10_000L,
+            trackerOnWait(syncWaitStarted)
+        );
+        assertEquals(6, limiter.asyncContendedCap());
+
+        CountDownLatch twelveGranted = new CountDownLatch(12);
+        for (int i = 0; i < 12; i++) {
+            limiter.acquireAsync(() -> false, Runnable::run).addListener(ActionListener.wrap(unused -> twelveGranted.countDown(), e -> {
+                throw new AssertionError(e);
+            }));
+        }
+        assertTrue(twelveGranted.await(5, TimeUnit.SECONDS));
+        assertEquals(12, limiter.asyncInFlight());
+        assertEquals(0, limiter.availablePermits());
+
+        CountDownLatch thirteenthGranted = new CountDownLatch(1);
+        limiter.acquireAsync(() -> false, Runnable::run).addListener(ActionListener.wrap(unused -> thirteenthGranted.countDown(), e -> {
+            throw new AssertionError(e);
+        }));
+        assertEquals(1, limiter.asyncWaiterCount());
+
+        CountDownLatch syncGranted = new CountDownLatch(1);
+        AtomicReference<Throwable> syncError = new AtomicReference<>();
+        Thread syncWaiter = new Thread(() -> {
+            try {
+                limiter.acquire();
+                syncGranted.countDown();
+                limiter.release();
+            } catch (Throwable t) {
+                syncError.set(t);
+            }
+        }, "v2-12slot-sync");
+
+        try {
+            syncWaiter.start();
+            assertTrue(syncWaitStarted.await(5, TimeUnit.SECONDS));
+            assertBusy(() -> assertEquals(Thread.State.TIMED_WAITING, syncWaiter.getState()));
+
+            // First async release immediately wakes parked sync (<1s on a 10s timeout).
+            limiter.releaseAsync();
+            assertTrue("sync waiter must wake on first async release", syncGranted.await(1, TimeUnit.SECONDS));
+            syncWaiter.join(5_000);
+            assertFalse(syncWaiter.isAlive());
+            assertNull(syncError.get());
+
+            // Drain remaining 11 async holders; 13th ticket gets granted as soon as asyncInFlight drops below 12.
+            for (int i = 0; i < 11; i++) {
+                limiter.releaseAsync();
+            }
+            assertTrue(thirteenthGranted.await(5, TimeUnit.SECONDS));
+            limiter.releaseAsync();
+        } finally {
+            syncWaiter.interrupt();
+            syncWaiter.join(5_000);
+        }
+        assertEquals(0, limiter.asyncInFlight());
+        assertEquals(0, limiter.holders());
+        assertEquals(totalPermits, limiter.availablePermits());
+    }
+
+    /**
+     * Stage 6 V2 barge vs parked sync: {@link ConcurrencyLimiter#tryAcquireAsync()} refuses when
+     * a sync waiter is parked or when {@code asyncInFlight >= asyncCapLocked()}, and
+     * {@link ConcurrencyLimitedStorageObject#startReadBytesAsync} with {@code barge=true}
+     * acquires and releases via {@code asyncInFlight}/{@code releaseAsync()}.
+     */
+    public void testAsyncBargeDoesNotStealPermitFromParkedSyncAndReleasesViaAsync() throws Exception {
+        CountDownLatch syncWaitStarted = new CountDownLatch(1);
+        ConcurrencyLimiter limiter = new ConcurrencyLimiter(
+            "s3",
+            new ExternalSourceSettings.BlobStoreConcurrency(4, false),
+            10_000L,
+            trackerOnWait(syncWaitStarted)
+        );
+        // Occupy all 4 permits via sync acquire, then park a sync waiter.
+        for (int i = 0; i < 4; i++) {
+            limiter.acquire();
+        }
+        CountDownLatch syncGranted = new CountDownLatch(1);
+        AtomicReference<Throwable> syncError = new AtomicReference<>();
+        Thread syncWaiter = new Thread(() -> {
+            try {
+                limiter.acquire();
+                syncGranted.countDown();
+                limiter.release();
+            } catch (Throwable t) {
+                syncError.set(t);
+            }
+        }, "v2-barge-sync");
+
+        try {
+            syncWaiter.start();
+            assertTrue(syncWaitStarted.await(5, TimeUnit.SECONDS));
+            assertBusy(() -> assertEquals(Thread.State.TIMED_WAITING, syncWaiter.getState()));
+
+            // Even with a permit returned directly to the semaphore? No, release() gives it to asyncWaiters
+            // only if queued; here asyncWaiters is empty so semaphore gets it and wakes syncWaiter.
+            // Before release, tryAcquireAsync refuses because semaphore is full and hasQueuedThreads() is true.
+            assertFalse(limiter.tryAcquireAsync());
+
+            // StorageObject barge also rejects with PermitMissException while sync is parked and leaves asyncInFlight=0.
+            StorageObject noopDelegate = new AbstractTestStorageObject() {
+                @Override
+                public InputStream newStream() {
+                    throw new UnsupportedOperationException();
+                }
+
+                @Override
+                public InputStream newStream(long position, long length) {
+                    throw new UnsupportedOperationException();
+                }
+
+                @Override
+                public long length() {
+                    return 0;
+                }
+
+                @Override
+                public Instant lastModified() {
+                    return Instant.EPOCH;
+                }
+
+                @Override
+                public boolean exists() {
+                    return true;
+                }
+
+                @Override
+                public StoragePath path() {
+                    return StoragePath.of("s3://bucket/barge");
+                }
+
+                @Override
+                public Releasable startReadBytesAsync(
+                    long position,
+                    long length,
+                    DirectBufferFactory factory,
+                    Executor executor,
+                    ActionListener<DirectReadBuffer> listener
+                ) {
+                    assertEquals("async barge must increment asyncInFlight", 1, limiter.asyncInFlight());
+                    listener.onResponse(new DirectReadBuffer(ByteBuffer.allocate(4), () -> {}));
+                    return () -> {};
+                }
+            };
+            ConcurrencyLimitedStorageObject limited = new ConcurrencyLimitedStorageObject(noopDelegate, limiter);
+            AtomicReference<Exception> bargeMiss = new AtomicReference<>();
+            limited.startReadBytesAsync(
+                0,
+                4,
+                len -> new DirectReadBuffer(ByteBuffer.allocate(len), () -> {}),
+                Runnable::run,
+                ActionListener.wrap(buf -> fail("expected PermitMissException"), bargeMiss::set),
+                true
+            );
+            assertThat(bargeMiss.get(), instanceOf(ConcurrencyLimiter.PermitMissException.class));
+            assertEquals(0, limiter.asyncInFlight());
+
+            for (int i = 0; i < 4; i++) {
+                limiter.release();
+            }
+            assertTrue(syncGranted.await(5, TimeUnit.SECONDS));
+            syncWaiter.join(5_000);
+            assertNull(syncError.get());
+
+            // Once idle, barge succeeds via tryAcquireAsync and returns via releaseAsync().
+            CountDownLatch bargeOk = new CountDownLatch(1);
+            limited.startReadBytesAsync(
+                0,
+                4,
+                len -> new DirectReadBuffer(ByteBuffer.allocate(len), () -> {}),
+                Runnable::run,
+                ActionListener.wrap(buf -> {
+                    buf.close();
+                    bargeOk.countDown();
+                }, e -> { throw new AssertionError(e); }),
+                true
+            );
+            assertTrue(bargeOk.await(5, TimeUnit.SECONDS));
+        } finally {
+            syncWaiter.interrupt();
+            syncWaiter.join(5_000);
+        }
+        assertEquals(0, limiter.asyncInFlight());
+        assertEquals(0, limiter.holders());
+        assertEquals(4, limiter.availablePermits());
+    }
+
+    /**
+     * Stage 6 V2 pure-sync parity: 2 sync sources × 2 streams on T=4 are admitted immediately.
+     */
+    public void testPureSyncParityAdmitsFullCapacityPromptly() throws Exception {
+        ConcurrencyLimiter limiter = new ConcurrencyLimiter("s3", new ExternalSourceSettings.BlobStoreConcurrency(4, false), 10_000L);
+        StorageObject raw = new ByteArrayStorageObject(StoragePath.of("s3://bucket/sync"), new byte[8], 0, 8);
+        StorageObject s1 = new ConcurrencyLimitedStorageObject(raw, limiter);
+        StorageObject s2 = new ConcurrencyLimitedStorageObject(raw, limiter);
+        List<InputStream> streams = new ArrayList<>();
+        try {
+            streams.add(s1.newStream());
+            streams.add(s1.newStream());
+            streams.add(s2.newStream());
+            streams.add(s2.newStream());
+            assertEquals(0, limiter.availablePermits());
+            assertEquals(4, limiter.holders());
+            assertEquals(0, limiter.asyncInFlight());
+        } finally {
+            for (InputStream in : streams) {
+                in.close();
+            }
+        }
+        assertEquals(4, limiter.availablePermits());
+        assertEquals(0, limiter.holders());
     }
 
     private static AdmissionTracker trackerOnWait(CountDownLatch waitStarted) {
@@ -1087,16 +947,6 @@ public class AsyncConcurrencyLimiterTests extends ESTestCase {
             @Override
             public Wait waitStarted(String gate, String waiter) {
                 waitStarted.countDown();
-                return AdmissionTracker.NOOP_WAIT;
-            }
-        };
-    }
-
-    private static AdmissionTracker trackerOnWait(AtomicInteger waitCount) {
-        return new AdmissionTracker() {
-            @Override
-            public Wait waitStarted(String gate, String waiter) {
-                waitCount.incrementAndGet();
                 return AdmissionTracker.NOOP_WAIT;
             }
         };
