@@ -16,6 +16,7 @@ import org.elasticsearch.telemetry.InstrumentType;
 import org.elasticsearch.telemetry.Measurement;
 import org.elasticsearch.telemetry.RecordingMeterRegistry;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.AdmissionTracker;
 import org.elasticsearch.xpack.esql.datasources.spi.DirectBufferFactory;
 import org.elasticsearch.xpack.esql.datasources.spi.DirectReadBuffer;
@@ -34,11 +35,14 @@ import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
@@ -485,5 +489,143 @@ public class QueryBudgetedStorageObjectTests extends ESTestCase {
         }
         assertEquals(2, limiter.availablePermits());
         assertEquals(0, budget.inFlight());
+    }
+
+    public void testInlineFailingCallbackDoesNotDoubleRefundSiblingBudgetPermit() throws Exception {
+        ConcurrencyBudgetAllocator allocator = new ConcurrencyBudgetAllocator(4, 5_000L);
+        TaskId queryId = new TaskId("coord", 99);
+        QueryConcurrencyBudget budgetA = allocator.register(queryId);
+        QueryConcurrencyBudget budgetB = allocator.register(queryId);
+        // Sibling B holds 1 shared async permit on Core; A holds 1 sync permit on its syncCore.
+        CountDownLatch siblingAsyncAcquired = new CountDownLatch(1);
+        budgetB.acquireAsync(null, false, () -> false, Runnable::run)
+            .addListener(ActionListener.wrap(v -> siblingAsyncAcquired.countDown(), e -> {
+                throw new AssertionError(e);
+            }));
+        assertTrue(siblingAsyncAcquired.await(5, TimeUnit.SECONDS));
+        budgetA.acquire();
+
+        byte[] payload = "abcdefgh".getBytes(StandardCharsets.UTF_8);
+        StorageObject delegate = new ByteArrayStorageObject(StoragePath.of("s3://bucket/inline"), payload, 0, payload.length);
+        StorageObject inlineBargeDelegate = new AbstractTestStorageObject() {
+            @Override
+            public InputStream newStream() throws IOException {
+                return delegate.newStream();
+            }
+
+            @Override
+            public InputStream newStream(long position, long length) throws IOException {
+                return delegate.newStream(position, length);
+            }
+
+            @Override
+            public long length() throws IOException {
+                return delegate.length();
+            }
+
+            @Override
+            public Instant lastModified() throws IOException {
+                return delegate.lastModified();
+            }
+
+            @Override
+            public boolean exists() throws IOException {
+                return delegate.exists();
+            }
+
+            @Override
+            public StoragePath path() {
+                return delegate.path();
+            }
+
+            @Override
+            public Releasable startReadBytesAsync(
+                long position,
+                long length,
+                DirectBufferFactory factory,
+                Executor executor,
+                ActionListener<DirectReadBuffer> listener
+            ) {
+                executor.execute(() -> listener.onResponse(new DirectReadBuffer(ByteBuffer.wrap(payload, 0, (int) length), () -> {})));
+                return () -> {};
+            }
+        };
+        QueryBudgetedStorageObject inlineBudgetedA = new QueryBudgetedStorageObject(inlineBargeDelegate, budgetA);
+
+        // 1. Non-barging startReadBytesAsync (shared async Core) with inline throwing callback
+        AtomicInteger asyncResponses = new AtomicInteger();
+        AtomicInteger asyncFailures = new AtomicInteger();
+        AssertionError asyncBoom = expectThrows(
+            AssertionError.class,
+            () -> inlineBudgetedA.startReadBytesAsync(0, 4, FACTORY, Runnable::run, new ActionListener<>() {
+                @Override
+                public void onResponse(DirectReadBuffer buf) {
+                    asyncResponses.incrementAndGet();
+                    throw new RuntimeException("inline async callback boom");
+                }
+
+                @Override
+                public void onFailure(Exception e) {
+                    asyncFailures.incrementAndGet();
+                }
+            }, false)
+        );
+        assertThat(asyncBoom.getCause().getMessage(), containsString("inline async callback boom"));
+        assertEquals(1, asyncResponses.get());
+        assertEquals(0, asyncFailures.get());
+        assertEquals("sibling async hold must stay accounted for", 1, budgetA.inFlight());
+        assertEquals(2, allocator.holders());
+
+        // 2. Barging startReadBytesAsync overload (syncCore) with inline throwing callback
+        AtomicInteger bargeFailures = new AtomicInteger();
+        RuntimeException bargeBoom = expectThrows(
+            RuntimeException.class,
+            () -> inlineBudgetedA.startReadBytesAsync(0, 4, FACTORY, Runnable::run, new ActionListener<>() {
+                @Override
+                public void onResponse(DirectReadBuffer buf) {
+                    throw new RuntimeException("inline barge callback boom");
+                }
+
+                @Override
+                public void onFailure(Exception e) {
+                    bargeFailures.incrementAndGet();
+                }
+            }, true)
+        );
+        assertThat(bargeBoom.getMessage(), containsString("inline barge callback boom"));
+        assertEquals(0, bargeFailures.get());
+        assertEquals("sync hold must stay accounted for", 1, budgetA.syncInFlight());
+        assertEquals(2, allocator.holders());
+
+        // 3. ByteBuffer readBytesAsync overload (syncCore) with inline executor (StorageObject catches and invokes onFailure)
+        QueryBudgetedStorageObject budgetedA = new QueryBudgetedStorageObject(delegate, budgetA);
+        AtomicInteger bufferResponses = new AtomicInteger();
+        AtomicInteger bufferFailures = new AtomicInteger();
+        budgetedA.readBytesAsync(0, ByteBuffer.allocate(4), Runnable::run, new ActionListener<>() {
+            @Override
+            public void onResponse(Integer read) {
+                bufferResponses.incrementAndGet();
+                throw new RuntimeException("inline buffer callback boom");
+            }
+
+            @Override
+            public void onFailure(Exception e) {
+                bufferFailures.incrementAndGet();
+            }
+        });
+        assertEquals(1, bufferResponses.get());
+        assertEquals(0, bufferFailures.get());
+        assertEquals("sync hold must stay accounted for", 1, budgetA.syncInFlight());
+        assertEquals("sibling async hold must stay accounted for", 1, budgetA.inFlight());
+        assertEquals(2, allocator.holders());
+
+        budgetB.releaseAsync();
+        budgetA.release();
+        assertEquals(0, budgetA.inFlight());
+        assertEquals(0, budgetA.syncInFlight());
+        assertEquals(0, allocator.holders());
+        budgetA.close();
+        budgetB.close();
+        assertEquals(0, allocator.activeQueryCount());
     }
 }

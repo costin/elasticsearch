@@ -512,7 +512,8 @@ public class QueryConcurrencyBudgetTests extends ESTestCase {
         QueryConcurrencyBudget.UNLIMITED.acquire(lease, true);
         QueryConcurrencyBudget.UNLIMITED.release(lease, true);
         assertEquals(4, lease.outstanding());
-        assertFalse(QueryConcurrencyBudget.UNLIMITED.tryPinOvershoot(lease));
+        QueryConcurrencyBudget.UNLIMITED.bind(lease);
+        assertFalse(lease.tryPinOvershoot());
     }
 
     private static RowGroupIo bound(QueryConcurrencyBudget budget, int unissued) {

@@ -229,8 +229,8 @@ public class AsyncQueryConcurrencyBudgetTests extends ESTestCase {
         assertTrue(granted.await(5, TimeUnit.SECONDS));
         assertEquals(2, budget.holders());
         assertEquals(2, allocator.holders());
-        budget.release();
-        budget.release();
+        budget.releaseAsync();
+        budget.releaseAsync();
         budget.close();
     }
 
