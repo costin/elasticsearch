@@ -27,6 +27,18 @@ public final class ExternalStats {
      * mtime (epoch millis) published into {@code SourceMetadata.sourceMetadata()} so the warm-path
      * lookup can match the cached entry without a storage round-trip.
      */
+    /**
+     * Token identifying the producing {@link DatasetIdentity} of a captured contribution, when verified provenance
+     * is present. Unverified contributions omit this key and are refused direct {@code statisticsStore} writes.
+     */
+    public static final String PRODUCER_IDENTITY_KEY = "_stats.producer_identity";
+
+    /**
+     * Storage object version observed when the contribution was captured (empty string when the backend
+     * reported no version). Required alongside {@link #PRODUCER_IDENTITY_KEY} for verified direct seeding.
+     */
+    public static final String OBJECT_VERSION_KEY = "_stats.object_version";
+
     public static final String MTIME_MILLIS_KEY = "_stats.file_mtime_millis";
 
     /**

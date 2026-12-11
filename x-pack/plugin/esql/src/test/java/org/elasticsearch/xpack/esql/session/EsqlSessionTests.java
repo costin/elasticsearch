@@ -1977,13 +1977,14 @@ public class EsqlSessionTests extends ESTestCase {
         assertEquals(Set.of("v"), pinnedReads.get(cPath).columns());
 
         try (ExternalSourceCacheService cache = new ExternalSourceCacheService(Settings.EMPTY)) {
+            String producerToken = identity.provenanceToken();
             Map<String, List<Map<String, Object>>> countCaptured = Map.of(
                 aPath,
-                List.of(rowCountContribution(1000L, boundReadConfig, 2L)),
+                List.of(tagged(rowCountContribution(1000L, boundReadConfig, 2L), producerToken)),
                 bPath,
-                List.of(rowCountContribution(2000L, boundReadConfig, 2L)),
+                List.of(tagged(rowCountContribution(2000L, boundReadConfig, 2L), producerToken)),
                 cPath,
-                List.of(rowCountContribution(3000L, boundReadConfig, 2L))
+                List.of(tagged(rowCountContribution(3000L, boundReadConfig, 2L), producerToken))
             );
             cache.reconcileSourceStatsFromContributions(
                 EsqlSession.stripPinnedContributions(countCaptured, pinnedReads),
@@ -1999,13 +2000,13 @@ public class EsqlSessionTests extends ESTestCase {
             );
             Map<String, List<Map<String, Object>>> captured = Map.of(
                 aPath,
-                List.of(colContribution(1000L, boundReadConfig, 2L, 10, 20)),
+                List.of(tagged(colContribution(1000L, boundReadConfig, 2L, 10, 20), producerToken)),
                 bPath,
-                List.of(colContribution(2000L, boundReadConfig, 2L, 5, 30)),
+                List.of(tagged(colContribution(2000L, boundReadConfig, 2L, 5, 30), producerToken)),
                 cPath,
                 List.of(
-                    stripeColContribution(3000L, boundReadConfig, 0L, 0L, 100L, false, 1L, 1, 15),
-                    stripeColContribution(3000L, boundReadConfig, 1L, 100L, 200L, true, 1L, 50, 50)
+                    tagged(stripeColContribution(3000L, boundReadConfig, 0L, 0L, 100L, false, 1L, 1, 15), producerToken),
+                    tagged(stripeColContribution(3000L, boundReadConfig, 1L, 100L, 200L, true, 1L, 50, 50), producerToken)
                 )
             );
             Map<String, List<Map<String, Object>>> stripped = EsqlSession.stripPinnedContributions(captured, pinnedReads);
@@ -2072,6 +2073,12 @@ public class EsqlSessionTests extends ESTestCase {
         map.put(ExternalStats.STRIPE_AT_START_KEY, true);
         map.put(ExternalStats.STRIPE_AT_END_KEY, true);
         map.put(ExternalStats.COVERAGE_IS_LAST_KEY, isLast);
+        return map;
+    }
+
+    private static Map<String, Object> tagged(Map<String, Object> map, String producerToken) {
+        map.put(ExternalStats.PRODUCER_IDENTITY_KEY, producerToken);
+        map.put(ExternalStats.OBJECT_VERSION_KEY, "");
         return map;
     }
 }

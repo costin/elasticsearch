@@ -3695,6 +3695,8 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
             contribution.put(ExternalStats.MTIME_MILLIS_KEY, 0L);
             contribution.put(ExternalStats.CONFIG_FINGERPRINT_KEY, "fp");
             contribution.put(ExternalStats.READ_CONFIG_FINGERPRINT_KEY, "rc");
+            contribution.put(ExternalStats.PRODUCER_IDENTITY_KEY, identity.provenanceToken());
+            contribution.put(ExternalStats.OBJECT_VERSION_KEY, "");
             contribution.put(SourceStatisticsSerializer.STATS_ROW_COUNT, 10L);
 
             service.reconcileSourceStatsFromContributions(
@@ -4756,6 +4758,332 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
                 assertNotNull("evicted: " + key.location(), service.getSchemaIfPresent(key));
             }
         }
+    }
+
+    public void testUnverifiedCompetingReadsInOneReconcileRefuseDirectWriteAndPreserveSchemaAmbiguity() throws Exception {
+        try (ExternalSourceCacheService service = new ExternalSourceCacheService(defaultSettings())) {
+            DatasetIdentity storeA = DatasetIdentity.of("v1", "secA", "storeA", "csv", "coordA");
+            DatasetIdentity storeB = DatasetIdentity.of("v1", "secB", "storeB", "csv", "coordB");
+            String f0 = "s3://bucket/unver/f0.csv";
+            String f1 = "s3://bucket/unver/f1.csv";
+            String fp = "fp-csv";
+            String rc = "rc-csv";
+
+            // Schema-store ambiguity check on f0 must stay intact even when seedA is supplied.
+            SchemaCacheKey keyA = SchemaCacheKey.build(f0, 1000L, null, storeA, false);
+            SchemaCacheKey keyB = SchemaCacheKey.build(f0, 1000L, null, storeB, false);
+            SchemaCacheEntry entry = SchemaCacheEntry.from(
+                List.of(new ReferenceAttribute(Source.EMPTY, null, "x", DataType.LONG, Nullability.TRUE, null, false)),
+                "csv",
+                f0,
+                Map.of(ExternalStats.CONFIG_FINGERPRINT_KEY, fp, ExternalStats.READ_CONFIG_FINGERPRINT_KEY, rc),
+                Map.of()
+            );
+            service.getOrComputeSchema(keyA, k -> entry);
+            service.getOrComputeSchema(keyB, k -> entry);
+
+            FileList listA = GlobExpander.fileListOf(
+                List.of(
+                    new StorageEntry(StoragePath.of(f0), 100L, Instant.ofEpochMilli(1000L)),
+                    new StorageEntry(StoragePath.of(f1), 200L, Instant.ofEpochMilli(1000L))
+                ),
+                "s3://bucket/unver/*.csv"
+            );
+            ExternalSourceCacheService.DirectStatsSeed seedA = new ExternalSourceCacheService.DirectStatsSeed(storeA, fp, rc, listA);
+
+            // Combine two competing unverified reads (same URI + mtime, Store A stripes + Store B whole-file) on f1
+            // in one reconcile alongside schema-ambiguous f0 -> neither schema-matched nor direct writes occur.
+            Map<String, Object> f1StripeA = stripeFragment(1000L, fp, 10L, 100L, 0L, 0L, 100L, true, true, true);
+            f1StripeA.put(ExternalStats.READ_CONFIG_FINGERPRINT_KEY, rc);
+            f1StripeA.put(SourceStatisticsSerializer.columnMinKey("x"), 1L);
+            f1StripeA.put(SourceStatisticsSerializer.columnMaxKey("x"), 5L);
+            f1StripeA.put(SourceStatisticsSerializer.columnValueCountKey("x"), 10L);
+            f1StripeA.put(SourceStatisticsSerializer.columnNullCountKey("x"), 0L);
+
+            Map<String, Object> f1WholeB = wholeFileStatsWithCol(1000L, fp, rc, 999L, 100L, 500L);
+            Map<String, List<Map<String, Object>>> competing = Map.of(
+                f0,
+                List.of(wholeFileStatsWithCol(1000L, fp, rc, 10L, 1L, 5L)),
+                f1,
+                List.of(f1StripeA, f1WholeB)
+            );
+            service.reconcileSourceStatsFromContributions(competing, competing, List.of(seedA));
+
+            assertNull(service.getStatistics(StatisticsKey.of(keyA, rc)));
+            assertNull(service.getStatistics(StatisticsKey.of(keyB, rc)));
+            assertNull(service.getStatistics(StatisticsKey.of(SchemaCacheKey.build(f1, 1000L, null, storeA, false), rc)));
+            assertNull(service.getStatistics(StatisticsKey.of(SchemaCacheKey.build(f1, 1000L, null, storeB, false), rc)));
+        }
+    }
+
+    public void testDirectStatsSeedStopsPreparingBatchOnBudgetExhaustion() {
+        // 80 KB total -> 12 KB statistics budget (~3 KB max entry), so individual ~700 B entries fit easily.
+        Settings tightBudget = Settings.builder()
+            .put("esql.external.cache.size", "80kb")
+            .put("esql.external.cache.enabled", true)
+            .put("esql.external.cache.listing.ttl", "30s")
+            .build();
+        try (ExternalSourceCacheService service = new ExternalSourceCacheService(tightBudget)) {
+            DatasetIdentity identity = DatasetIdentity.of("v1", "sec", "store", "csv", "coord");
+            String fp = "fp-csv";
+            String rc = "rc-csv";
+            int fileCount = 25;
+            List<StorageEntry> entries = new ArrayList<>(fileCount);
+            Map<String, List<Map<String, Object>>> contribs = new LinkedHashMap<>(fileCount);
+            for (int i = 0; i < fileCount; i++) {
+                String path = "s3://bucket/prep/f" + i + ".csv";
+                entries.add(new StorageEntry(StoragePath.of(path), 100L + i, Instant.ofEpochMilli(1000L)));
+                Map<String, Object> m = wholeFileStatsWithCol(1000L, fp, rc, 10L + i, i, 100L + i);
+                m.put(ExternalStats.PRODUCER_IDENTITY_KEY, identity.provenanceToken());
+                m.put(ExternalStats.OBJECT_VERSION_KEY, "");
+                contribs.put(path, List.of(m));
+            }
+            FileList list = GlobExpander.fileListOf(entries, "s3://bucket/prep/*.csv");
+            ExternalSourceCacheService.DirectStatsSeed seed = new ExternalSourceCacheService.DirectStatsSeed(identity, fp, rc, list);
+
+            // Part 1: raw batch > budget stops staging early before commitPendingSeedBatches runs.
+            service.reconcileSourceStatsFromContributions(contribs, contribs, List.of(seed));
+            assertEquals(0L, ((Number) service.usageStats().get("statistics_cache.count")).longValue());
+            assertEquals(0L, ((Number) service.usageStats().get("statistics_cache.evictions")).longValue());
+            assertThat(service.lastSeedBatchStagedCount(), greaterThan(0));
+            assertThat(service.lastSeedBatchStagedCount(), lessThan(fileCount));
+            assertEquals(0, service.lastSeedBatchPreparedCount());
+
+            // Part 2: fill ~60% of budget with 10 resident entries, then offer a 10-file batch whose raw size
+            // fits in budget -> commitPendingSeedBatches breaks early as soon as currentWeight + incrementalBytes > budget.
+            int fitCount = 10;
+            FileList fitList = GlobExpander.fileListOf(entries.subList(0, fitCount), "s3://bucket/prep/*.csv");
+            ExternalSourceCacheService.DirectStatsSeed fitSeed = new ExternalSourceCacheService.DirectStatsSeed(identity, fp, rc, fitList);
+            Map<String, List<Map<String, Object>>> fitContribs = new LinkedHashMap<>(fitCount);
+            for (int i = 0; i < fitCount; i++) {
+                String p = entries.get(i).path().toString();
+                fitContribs.put(p, contribs.get(p));
+            }
+            service.reconcileSourceStatsFromContributions(fitContribs, fitContribs, List.of(fitSeed));
+            assertEquals(fitCount, ((Number) service.usageStats().get("statistics_cache.count")).intValue());
+            assertEquals(0L, ((Number) service.usageStats().get("statistics_cache.evictions")).longValue());
+
+            int partialCount = 10;
+            List<StorageEntry> partialEntries = new ArrayList<>(partialCount);
+            Map<String, List<Map<String, Object>>> partialContribs = new LinkedHashMap<>(partialCount);
+            for (int i = 0; i < partialCount; i++) {
+                String path = "s3://bucket/prep2/g" + i + ".csv";
+                partialEntries.add(new StorageEntry(StoragePath.of(path), 100L + i, Instant.ofEpochMilli(1000L)));
+                Map<String, Object> m = wholeFileStatsWithCol(1000L, fp, rc, 10L + i, i, 100L + i);
+                m.put(ExternalStats.PRODUCER_IDENTITY_KEY, identity.provenanceToken());
+                m.put(ExternalStats.OBJECT_VERSION_KEY, "");
+                partialContribs.put(path, List.of(m));
+            }
+            ExternalSourceCacheService.DirectStatsSeed partialSeed = new ExternalSourceCacheService.DirectStatsSeed(
+                identity,
+                fp,
+                rc,
+                GlobExpander.fileListOf(partialEntries, "s3://bucket/prep2/*.csv")
+            );
+            service.reconcileSourceStatsFromContributions(partialContribs, partialContribs, List.of(partialSeed));
+            assertEquals(fitCount, ((Number) service.usageStats().get("statistics_cache.count")).intValue());
+            assertEquals(0L, ((Number) service.usageStats().get("statistics_cache.evictions")).longValue());
+            assertThat(service.lastSeedBatchPreparedCount(), greaterThan(0));
+            assertThat(service.lastSeedBatchPreparedCount(), lessThan(partialCount));
+        }
+    }
+
+    public void testConcurrentStatisticsWriterAndSeedBatchPreventEvictionsAndLostUpdates() throws Exception {
+        // 80 KB total -> 12 KB statistics budget.
+        Settings tightBudget = Settings.builder()
+            .put("esql.external.cache.size", "80kb")
+            .put("esql.external.cache.enabled", true)
+            .put("esql.external.cache.listing.ttl", "30s")
+            .build();
+        // 1. Concurrent schema-backed writer fills statisticsStore BEFORE seed batch acquires statisticsStoreLock -> 0 evictions.
+        try (ExternalSourceCacheService service = new ExternalSourceCacheService(tightBudget)) {
+            DatasetIdentity identity = DatasetIdentity.of("v1", "sec", "store", "csv", "coord");
+            String fp = "fp-csv";
+            String rc = "rc-csv";
+            List<StorageEntry> seedEntries = new ArrayList<>();
+            Map<String, List<Map<String, Object>>> seedContribs = new LinkedHashMap<>();
+            for (int i = 0; i < 10; i++) {
+                String p = "s3://bucket/conc/s" + i + ".csv";
+                seedEntries.add(new StorageEntry(StoragePath.of(p), 100L, Instant.ofEpochMilli(1000L)));
+                Map<String, Object> m = wholeFileStatsWithCol(1000L, fp, rc, 10L, i, 20L + i);
+                m.put(ExternalStats.PRODUCER_IDENTITY_KEY, identity.provenanceToken());
+                m.put(ExternalStats.OBJECT_VERSION_KEY, "");
+                seedContribs.put(p, List.of(m));
+            }
+            ExternalSourceCacheService.DirectStatsSeed seed = new ExternalSourceCacheService.DirectStatsSeed(
+                identity,
+                fp,
+                rc,
+                GlobExpander.fileListOf(seedEntries, "s3://bucket/conc/*.csv")
+            );
+
+            Map<String, Map<String, Object>> residentWrites = new LinkedHashMap<>();
+            for (int i = 0; i < 10; i++) {
+                String p = "s3://bucket/conc/r" + i + ".csv";
+                SchemaCacheKey rk = SchemaCacheKey.build(p, 1000L, null, identity, false);
+                service.getOrComputeSchema(
+                    rk,
+                    k -> SchemaCacheEntry.from(
+                        List.of(new ReferenceAttribute(Source.EMPTY, null, "x", DataType.LONG, Nullability.TRUE, null, false)),
+                        "csv",
+                        p,
+                        Map.of(ExternalStats.CONFIG_FINGERPRINT_KEY, fp, ExternalStats.READ_CONFIG_FINGERPRINT_KEY, rc),
+                        Map.of()
+                    )
+                );
+                residentWrites.put(p, wholeFileStatsWithCol(1000L, fp, rc, 5L, i, 10L + i));
+            }
+
+            CountDownLatch enteredHook = new CountDownLatch(1);
+            CountDownLatch releaseHook = new CountDownLatch(1);
+            service.onSeedBatchBeforeCommitLock = () -> {
+                enteredHook.countDown();
+                try {
+                    assertTrue(releaseHook.await(10, TimeUnit.SECONDS));
+                } catch (InterruptedException e) {
+                    throw new AssertionError(e);
+                }
+            };
+
+            ExecutorService exec = Executors.newSingleThreadExecutor();
+            try {
+                Future<?> seedFuture = exec.submit(
+                    () -> service.reconcileSourceStatsFromContributions(seedContribs, seedContribs, List.of(seed))
+                );
+                assertTrue(enteredHook.await(10, TimeUnit.SECONDS));
+                service.reconcileSourceStats(residentWrites);
+                releaseHook.countDown();
+                seedFuture.get(10, TimeUnit.SECONDS);
+            } finally {
+                exec.shutdownNow();
+            }
+            assertEquals(0L, ((Number) service.usageStats().get("statistics_cache.evictions")).longValue());
+        }
+
+        // 2. Concurrent writer merges into the same StatisticsKey before lock, and another writer blocks on
+        // statisticsStoreLock between admission check and put -> zero evictions and zero lost updates.
+        try (ExternalSourceCacheService service = new ExternalSourceCacheService(defaultSettings())) {
+            DatasetIdentity identity = DatasetIdentity.of("v1", "sec", "store", "csv", "coord");
+            String fp = "fp-csv";
+            String rc = "rc-csv";
+            String f0 = "s3://bucket/merge/f0.csv";
+            String f1 = "s3://bucket/merge/f1.csv";
+            SchemaCacheKey f0Key = SchemaCacheKey.build(f0, 1000L, null, identity, false);
+            SchemaCacheKey f1Key = SchemaCacheKey.build(f1, 1000L, null, identity, false);
+            service.getOrComputeSchema(
+                f0Key,
+                k -> SchemaCacheEntry.from(
+                    List.of(
+                        new ReferenceAttribute(Source.EMPTY, null, "x", DataType.LONG, Nullability.TRUE, null, false),
+                        new ReferenceAttribute(Source.EMPTY, null, "y", DataType.LONG, Nullability.TRUE, null, false)
+                    ),
+                    "csv",
+                    f0,
+                    Map.of(ExternalStats.CONFIG_FINGERPRINT_KEY, fp, ExternalStats.READ_CONFIG_FINGERPRINT_KEY, rc),
+                    Map.of()
+                )
+            );
+            FileList list = GlobExpander.fileListOf(
+                List.of(
+                    new StorageEntry(StoragePath.of(f0), 100L, Instant.ofEpochMilli(1000L)),
+                    new StorageEntry(StoragePath.of(f1), 200L, Instant.ofEpochMilli(1000L))
+                ),
+                "s3://bucket/merge/*.csv"
+            );
+            ExternalSourceCacheService.DirectStatsSeed seed1 = new ExternalSourceCacheService.DirectStatsSeed(identity, fp, rc, list);
+
+            Map<String, Object> f1ColX = wholeFileStatsWithCol(1000L, fp, rc, 10L, 3L, 30L);
+            f1ColX.put(ExternalStats.PRODUCER_IDENTITY_KEY, identity.provenanceToken());
+            f1ColX.put(ExternalStats.OBJECT_VERSION_KEY, "");
+            Map<String, List<Map<String, Object>>> seed1Contribs = Map.of(f1, List.of(f1ColX));
+
+            Map<String, Object> f1ColY = wholeFileStats(1000L, fp, 10L);
+            f1ColY.put(ExternalStats.READ_CONFIG_FINGERPRINT_KEY, rc);
+            f1ColY.put(SourceStatisticsSerializer.columnMinKey("y"), 7L);
+            f1ColY.put(SourceStatisticsSerializer.columnMaxKey("y"), 70L);
+            f1ColY.put(SourceStatisticsSerializer.columnValueCountKey("y"), 10L);
+            f1ColY.put(SourceStatisticsSerializer.columnNullCountKey("y"), 0L);
+            f1ColY.put(ExternalStats.PRODUCER_IDENTITY_KEY, identity.provenanceToken());
+            f1ColY.put(ExternalStats.OBJECT_VERSION_KEY, "");
+            Map<String, List<Map<String, Object>>> concurrentSeedContribs = Map.of(f1, List.of(f1ColY));
+
+            CountDownLatch beforeLockEntered = new CountDownLatch(1);
+            CountDownLatch beforeLockRelease = new CountDownLatch(1);
+            CountDownLatch betweenEntered = new CountDownLatch(1);
+            CountDownLatch betweenRelease = new CountDownLatch(1);
+            service.onSeedBatchBeforeCommitLock = () -> {
+                service.onSeedBatchBeforeCommitLock = null;
+                beforeLockEntered.countDown();
+                try {
+                    assertTrue(beforeLockRelease.await(10, TimeUnit.SECONDS));
+                } catch (InterruptedException e) {
+                    throw new AssertionError(e);
+                }
+                service.onSeedBatchBetweenCheckAndPut = () -> {
+                    service.onSeedBatchBetweenCheckAndPut = null;
+                    betweenEntered.countDown();
+                    try {
+                        assertTrue(betweenRelease.await(10, TimeUnit.SECONDS));
+                    } catch (InterruptedException e) {
+                        throw new AssertionError(e);
+                    }
+                };
+            };
+
+            ExecutorService exec = Executors.newSingleThreadExecutor();
+            try {
+                Future<?> seed1Future = exec.submit(
+                    () -> service.reconcileSourceStatsFromContributions(seed1Contribs, seed1Contribs, List.of(seed1))
+                );
+                assertTrue(beforeLockEntered.await(10, TimeUnit.SECONDS));
+
+                service.reconcileSourceStatsFromContributions(concurrentSeedContribs, concurrentSeedContribs, List.of(seed1));
+                beforeLockRelease.countDown();
+
+                assertTrue(betweenEntered.await(10, TimeUnit.SECONDS));
+                Map<String, Object> f0Stats = wholeFileStatsWithCol(1000L, fp, rc, 5L, 1L, 9L);
+                Thread blockedWriter = new Thread(() -> service.reconcileSourceStats(Map.of(f0, f0Stats)));
+                blockedWriter.start();
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+                while (blockedWriter.getState() != Thread.State.BLOCKED && System.nanoTime() < deadline) {
+                    Thread.onSpinWait();
+                }
+                assertEquals(Thread.State.BLOCKED, blockedWriter.getState());
+
+                betweenRelease.countDown();
+                seed1Future.get(10, TimeUnit.SECONDS);
+                blockedWriter.join(10_000);
+                assertFalse(blockedWriter.isAlive());
+            } finally {
+                exec.shutdownNow();
+            }
+
+            Map<String, Object> f1Merged = service.getStatistics(StatisticsKey.of(f1Key, rc));
+            assertNotNull(f1Merged);
+            assertEquals(3L, f1Merged.get(SourceStatisticsSerializer.columnMinKey("x")));
+            assertEquals(7L, f1Merged.get(SourceStatisticsSerializer.columnMinKey("y")));
+            Map<String, Object> f0Committed = service.getStatistics(StatisticsKey.of(f0Key, rc));
+            assertNotNull(f0Committed);
+            assertEquals(1L, f0Committed.get(SourceStatisticsSerializer.columnMinKey("x")));
+            assertEquals(0L, ((Number) service.usageStats().get("statistics_cache.evictions")).longValue());
+        }
+    }
+
+    private static Map<String, Object> wholeFileStatsWithCol(
+        long mtime,
+        String fingerprint,
+        String readConfig,
+        long rows,
+        long min,
+        long max
+    ) {
+        Map<String, Object> m = wholeFileStats(mtime, fingerprint, rows);
+        m.put(ExternalStats.READ_CONFIG_FINGERPRINT_KEY, readConfig);
+        m.put(SourceStatisticsSerializer.columnMinKey("x"), min);
+        m.put(SourceStatisticsSerializer.columnMaxKey("x"), max);
+        m.put(SourceStatisticsSerializer.columnValueCountKey("x"), rows);
+        m.put(SourceStatisticsSerializer.columnNullCountKey("x"), 0L);
+        return m;
     }
 
     /**

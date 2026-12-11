@@ -206,6 +206,15 @@ public final class DatasetIdentity {
         return new Participants(participantsHi, participantsLo);
     }
 
+    /** Full dataset/source/participants provenance token used to verify direct stats seed contributions. */
+    public String provenanceToken() {
+        return ReadConfigFingerprint.render(datasetHi, datasetLo)
+            + ":"
+            + ReadConfigFingerprint.render(sourceHi, sourceLo)
+            + ":"
+            + ReadConfigFingerprint.render(participantsHi, participantsLo);
+    }
+
     /** An opaque equality token over the participant lanes; the lanes stay private to {@link DatasetIdentity}. */
     static final class Participants {
 

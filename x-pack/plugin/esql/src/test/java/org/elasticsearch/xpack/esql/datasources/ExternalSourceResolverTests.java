@@ -4332,10 +4332,41 @@ public class ExternalSourceResolverTests extends ESTestCase {
         Map<String, List<Map<String, Object>>> contributions,
         ExternalSourceResolution.ResolvedSource resolved
     ) {
-        List<ExternalSourceCacheService.DirectStatsSeed> seeds = resolved.directStatsSeed() != null
-            ? List.of(resolved.directStatsSeed())
-            : List.of();
-        cacheService.reconcileSourceStatsFromContributions(contributions, contributions, seeds);
+        ExternalSourceCacheService.DirectStatsSeed seed = resolved.directStatsSeed();
+        if (seed == null) {
+            cacheService.reconcileSourceStatsFromContributions(contributions, contributions, List.of());
+            return;
+        }
+        Map<String, List<Map<String, Object>>> tagged = tagContributions(contributions, seed);
+        cacheService.reconcileSourceStatsFromContributions(tagged, tagged, List.of(seed));
+    }
+
+    private static Map<String, List<Map<String, Object>>> tagContributions(
+        Map<String, List<Map<String, Object>>> contributions,
+        ExternalSourceCacheService.DirectStatsSeed seed
+    ) {
+        Map<String, String> versions = new HashMap<>();
+        FileList fileList = seed.fileList();
+        for (int i = 0; i < fileList.fileCount(); i++) {
+            String ver = fileList.version(i);
+            versions.put(fileList.path(i).toString(), ver == null ? "" : ver);
+        }
+        String producerToken = seed.datasetIdentity().provenanceToken();
+        Map<String, List<Map<String, Object>>> tagged = new LinkedHashMap<>(contributions.size());
+        for (Map.Entry<String, List<Map<String, Object>>> e : contributions.entrySet()) {
+            String version = versions.get(e.getKey());
+            List<Map<String, Object>> list = new ArrayList<>(e.getValue().size());
+            for (Map<String, Object> raw : e.getValue()) {
+                Map<String, Object> copy = new LinkedHashMap<>(raw);
+                copy.put(ExternalStats.PRODUCER_IDENTITY_KEY, producerToken);
+                if (version != null) {
+                    copy.put(ExternalStats.OBJECT_VERSION_KEY, version);
+                }
+                list.add(copy);
+            }
+            tagged.put(e.getKey(), list);
+        }
+        return tagged;
     }
 
     /**
@@ -4763,12 +4794,27 @@ public class ExternalSourceResolverTests extends ESTestCase {
             assertNotNull(coldB.directStatsSeed());
             String fpB = coldB.metadata().sourceMetadata().get(ExternalStats.CONFIG_FINGERPRINT_KEY) instanceof String s ? s : "";
 
-            // Ambiguous multi-seed reconcile leaves Store A intact and writes nothing for Store B.
-            cacheService.reconcileSourceStatsFromContributions(
-                Map.of(f1, List.of(csvColStatsContribution(fpB, rc, 99L, 100L, 500L))),
-                Map.of(f1, List.of(csvColStatsContribution(fpB, rc, 99L, 100L, 500L))),
-                List.of(coldA.directStatsSeed(), coldB.directStatsSeed())
-            );
+            // Two competing unverified reads (same URI + mtime, different stores: Store A stripes + Store B whole-file)
+            // in one reconcile with Store A's seed must write nothing directly and keep Store A intact.
+            Map<String, Object> unverifiedStripeA = new LinkedHashMap<>(csvColStatsContribution(fpA, rc, 99L, 1L, 999L));
+            unverifiedStripeA.put(ExternalStats.PARTIAL_CHUNK_KEY, Boolean.TRUE);
+            unverifiedStripeA.put(ExternalStats.STRIPE_SIZE_KEY, 100L);
+            unverifiedStripeA.put(ExternalStats.STRIPE_ORDINAL_KEY, 0L);
+            unverifiedStripeA.put(ExternalStats.COVERAGE_START_KEY, 0L);
+            unverifiedStripeA.put(ExternalStats.COVERAGE_END_KEY, 100L);
+            unverifiedStripeA.put(ExternalStats.STRIPE_AT_START_KEY, Boolean.TRUE);
+            unverifiedStripeA.put(ExternalStats.STRIPE_AT_END_KEY, Boolean.TRUE);
+            unverifiedStripeA.put(ExternalStats.COVERAGE_IS_LAST_KEY, Boolean.TRUE);
+            Map<String, Object> unverifiedWholeB = csvColStatsContribution(fpB, rc, 99L, 100L, 500L);
+            Map<String, List<Map<String, Object>>> competing = Map.of(f1, List.of(unverifiedStripeA, unverifiedWholeB));
+            cacheService.reconcileSourceStatsFromContributions(competing, competing, List.of(coldA.directStatsSeed()));
+
+            // Store B must remain unseeded after the competing unverified reconcile.
+            Map<String, Object> effB = new HashMap<>(configB);
+            effB.put(FormatNameResolver.CONFIG_FORMAT, "csv");
+            DatasetIdentity bIdentity = resolver.datasetIdentity("f1.csv", "", "", effB);
+            assertNull(cacheService.getStatistics(StatisticsKey.of(SchemaCacheKey.build(f1, 0L, null, bIdentity, false), rc)));
+
             metadataReads.set(0);
             ExternalSourceResolution.ResolvedSource warmA = resolveFfw(resolver, glob, configA, null);
             assertEquals(0, metadataReads.get());
@@ -4838,26 +4884,10 @@ public class ExternalSourceResolverTests extends ESTestCase {
                 coldV1
             );
 
-            // Also put a schemaStore entry for f1@v1 to verify v2 reconcile never overwrites v1's schema-matched stats.
             Map<String, Object> effectiveConfig = new HashMap<>(config);
             effectiveConfig.put(FormatNameResolver.CONFIG_FORMAT, "csv");
             DatasetIdentity f1Identity = resolver.datasetIdentity("f1.csv", "", "", effectiveConfig);
             SchemaCacheKey f1V1Key = SchemaCacheKey.build(f1, 0L, "v1", f1Identity, false);
-            cacheService.getOrComputeSchema(
-                f1V1Key,
-                k -> SchemaCacheEntry.from(
-                    new SimpleSourceMetadata(
-                        schema,
-                        "csv",
-                        f1,
-                        null,
-                        null,
-                        Map.of(ExternalStats.CONFIG_FINGERPRINT_KEY, fp, ExternalStats.READ_CONFIG_FINGERPRINT_KEY, rc),
-                        Map.of()
-                    )
-                )
-            );
-            reconcileWithSeed(cacheService, Map.of(f1, List.of(csvColStatsContribution(fp, rc, 20L, 2L, 10L))), coldV1);
 
             // Overwrite f1 at the SAME mtime (Instant.EPOCH = 0L) with version "v2".
             v1Listing.set(1, new StorageEntry(StoragePath.of(f1), 200, Instant.EPOCH, "v2"));
@@ -4869,6 +4899,11 @@ public class ExternalSourceResolverTests extends ESTestCase {
                 "v2 must miss column MIN before reconcile",
                 coldV2.metadata().sourceMetadata().get(SourceStatisticsSerializer.columnMinKey("x"))
             );
+
+            // Unverified v2 contribution must be refused direct write even with coldV2.directStatsSeed().
+            Map<String, List<Map<String, Object>>> unverifiedV2 = Map.of(f1, List.of(csvColStatsContribution(fp, rc, 20L, 99L, 999L)));
+            cacheService.reconcileSourceStatsFromContributions(unverifiedV2, unverifiedV2, List.of(coldV2.directStatsSeed()));
+            assertNull(cacheService.getStatistics(StatisticsKey.of(SchemaCacheKey.build(f1, 0L, "v2", f1Identity, false), rc)));
 
             reconcileWithSeed(
                 cacheService,
@@ -4916,16 +4951,16 @@ public class ExternalSourceResolverTests extends ESTestCase {
             String fp = cold.metadata().sourceMetadata().get(ExternalStats.CONFIG_FINGERPRINT_KEY) instanceof String s ? s : "";
             String rc = ReadConfigFingerprint.of(schema, DeclaredReadSpec.NONE);
 
-            cacheService.reconcileSourceStatsFromContributions(
-                Map.of(
-                    f0,
-                    List.of(csvColStatsContribution(fp, rc, 10L, 1L, 10L)),
-                    f1,
-                    List.of(csvColStatsContribution(fp, rc, 20L, 2L, 20L)),
-                    f2,
-                    List.of(csvColStatsContribution(fp, rc, 30L, 3L, 30L))
-                )
+            // Even with DirectStatsSeed present, contributions lacking producer provenance must be refused.
+            Map<String, List<Map<String, Object>>> unverified = Map.of(
+                f0,
+                List.of(csvColStatsContribution(fp, rc, 10L, 1L, 10L)),
+                f1,
+                List.of(csvColStatsContribution(fp, rc, 20L, 2L, 20L)),
+                f2,
+                List.of(csvColStatsContribution(fp, rc, 30L, 3L, 30L))
             );
+            cacheService.reconcileSourceStatsFromContributions(unverified, unverified, List.of(cold.directStatsSeed()));
 
             metadataReads.set(0);
             ExternalSourceResolution.ResolvedSource warm = resolveFfw(resolver, glob, config, null);
@@ -5180,7 +5215,11 @@ public class ExternalSourceResolverTests extends ESTestCase {
                 List.of(SourceStatisticsSerializer.removeColumnStatFamilies(unstripped.get(f2).getFirst(), Set.of("x"), false))
             );
 
-            cacheService.reconcileSourceStatsFromContributions(stripped, unstripped, List.of(cold.directStatsSeed()));
+            cacheService.reconcileSourceStatsFromContributions(
+                tagContributions(stripped, cold.directStatsSeed()),
+                tagContributions(unstripped, cold.directStatsSeed()),
+                List.of(cold.directStatsSeed())
+            );
 
             metadataReads.set(0);
             ExternalSourceResolution.ResolvedSource warm = resolveFfw(resolver, glob, config, null);
