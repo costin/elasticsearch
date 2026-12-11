@@ -101,6 +101,16 @@ class ConcurrencyLimiter implements AdmissionGate {
         long acquireTimeoutMs,
         AdmissionTracker tracker
     ) {
+        this(scheme, concurrency, acquireTimeoutMs, tracker, new Semaphore(concurrency.permits(), true));
+    }
+
+    ConcurrencyLimiter(
+        String scheme,
+        ExternalSourceSettings.BlobStoreConcurrency concurrency,
+        long acquireTimeoutMs,
+        AdmissionTracker tracker,
+        Semaphore semaphore
+    ) {
         if (Strings.isNullOrEmpty(scheme)) {
             throw new IllegalArgumentException("Scheme cannot be null or empty");
         }
@@ -112,7 +122,7 @@ class ConcurrencyLimiter implements AdmissionGate {
         this.concurrency = concurrency;
         this.acquireTimeoutMs = acquireTimeoutMs;
         this.asyncContendedCap = Math.max(1, concurrency.permits() / 2);
-        this.semaphore = new Semaphore(concurrency.permits(), true);
+        this.semaphore = Objects.requireNonNull(semaphore, "semaphore");
         this.tracker = tracker == null ? AdmissionTracker.NOOP : tracker;
         this.tracker.register(this);
     }
@@ -154,8 +164,8 @@ class ConcurrencyLimiter implements AdmissionGate {
     /**
      * Acquires a synchronous permit via the fair {@link Semaphore}. When contended, spare
      * semaphore permits are drained to queued async tickets up to {@link #asyncCapLocked()}
-     * before parking and again on timeout or interrupt so no async ticket stays blocked after
-     * the last sync waiter leaves.
+     * before parking and again on exit (whether acquired, timed out, or interrupted) so no
+     * async ticket stays stranded behind idle permits while or after the last sync waiter leaves.
      */
     void acquire() throws TimeoutException, InterruptedException {
         if (semaphore == null) {
@@ -169,24 +179,26 @@ class ConcurrencyLimiter implements AdmissionGate {
             throw new TimeoutException("sync acquire from a grant continuation; wait on the ticket instead");
         }
         long startNanos = System.nanoTime();
+        long deadlineNanos = startNanos + TimeUnit.MILLISECONDS.toNanos(Math.max(0L, acquireTimeoutMs));
         AdmissionTracker.Wait wait = tracker.waitStarted(name(), Thread.currentThread().getName());
         boolean acquired = false;
         try {
-            drainSparesToTickets();
-            acquired = semaphore.tryAcquire(acquireTimeoutMs, TimeUnit.MILLISECONDS);
+            drainSparesToTickets(deadlineNanos);
+            long remainingNanos = deadlineNanos - System.nanoTime();
+            acquired = remainingNanos > 0L && semaphore.tryAcquire(remainingNanos, TimeUnit.NANOSECONDS);
             if (acquired == false) {
                 throw new TimeoutException(timeoutMessage());
             }
         } finally {
-            if (acquired == false) {
-                try {
-                    wait.finished();
-                } finally {
-                    drainSparesToTickets();
+            try {
+                if (acquired == false) {
+                    finishWaitSafely(wait);
                 }
+            } finally {
+                drainSparesToTickets();
             }
         }
-        wait.granted();
+        grantWaitSafely(wait);
         long waitMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
         if (waitMs > WARN_WAIT_THRESHOLD_MS) {
             long lastWarn = lastWarnLogTime.get();
@@ -194,6 +206,22 @@ class ConcurrencyLimiter implements AdmissionGate {
             if (now - lastWarn > WARN_LOG_INTERVAL_MS && lastWarnLogTime.compareAndSet(lastWarn, now)) {
                 logger.warn("[{}] request waited [{}]ms for a concurrency permit (max permits [{}])", scheme, waitMs, maxPermits());
             }
+        }
+    }
+
+    private static void grantWaitSafely(AdmissionTracker.Wait wait) {
+        try {
+            wait.granted();
+        } catch (Exception e) {
+            logger.warn("admission tracker granted callback failed", e);
+        }
+    }
+
+    private static void finishWaitSafely(AdmissionTracker.Wait wait) {
+        try {
+            wait.finished();
+        } catch (Exception e) {
+            logger.warn("admission tracker finished callback failed", e);
         }
     }
 
@@ -234,7 +262,7 @@ class ConcurrencyLimiter implements AdmissionGate {
             if (asyncWaiters.isEmpty() == false
                 || asyncInFlight >= asyncCapLocked()
                 || semaphore.hasQueuedThreads()
-                || semaphore.tryAcquire() == false) {
+                || tryAcquireSemaphoreFair() == false) {
                 return false;
             }
             asyncInFlight++;
@@ -365,7 +393,7 @@ class ConcurrencyLimiter implements AdmissionGate {
             } else if (asyncWaiters.isEmpty()
                 && asyncInFlight < asyncCapLocked()
                 && semaphore.hasQueuedThreads() == false
-                && semaphore.tryAcquire()) {
+                && tryAcquireSemaphoreFair()) {
                     asyncInFlight++;
                     AsyncWaiter waiter = new AsyncWaiter(listener, cancel);
                     waiter.completeGrant();
@@ -545,9 +573,9 @@ class ConcurrencyLimiter implements AdmissionGate {
 
     /**
      * Gives leftover semaphore permits to the FIFO ticket queue up to {@link #asyncCapLocked()}.
-     * Called after enqueue (waiters skip {@code tryAcquire} when the queue is already non-empty),
-     * before sync {@link #acquire()} waits on the semaphore, and if a sync wait fails without a
-     * permit.
+     * Called after enqueue (waiters skip {@code tryAcquireSemaphoreFair()} when the queue is already
+     * non-empty), before sync {@link #acquire()} waits on the semaphore, and on {@link #acquire()}
+     * exit (acquired, timed out, or interrupted).
      */
     private void grantSparesLocked() {
         assert asyncLock.isHeldByCurrentThread();
@@ -555,10 +583,44 @@ class ConcurrencyLimiter implements AdmissionGate {
         while (asyncWaiters.isEmpty() == false
             && asyncInFlight < asyncCapLocked()
             && semaphore.hasQueuedThreads() == false
-            && semaphore.tryAcquire()) {
+            && tryAcquireSemaphoreFair()) {
             asyncInFlight++;
             asyncWaiters.removeFirst().completeGrant();
         }
+    }
+
+    /**
+     * Fair zero-timeout semaphore probe for async admission/spare-draining so async callers obey
+     * AQS {@code hasQueuedPredecessors()} across the sync-park race window without consuming a
+     * pre-interrupted caller's interrupt flag.
+     */
+    private boolean tryAcquireSemaphoreFair() {
+        boolean interrupted = Thread.interrupted();
+        try {
+            return semaphore.tryAcquire(0, TimeUnit.NANOSECONDS);
+        } catch (InterruptedException e) {
+            interrupted = true;
+            return false;
+        } finally {
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
+        }
+    }
+
+    private void drainSparesToTickets(long deadlineNanos) throws InterruptedException, TimeoutException {
+        long remainingNanos = deadlineNanos - System.nanoTime();
+        if (remainingNanos <= 0L || asyncLock.tryLock(remainingNanos, TimeUnit.NANOSECONDS) == false) {
+            throw new TimeoutException(timeoutMessage());
+        }
+        List<Runnable> completions;
+        try {
+            grantSparesLocked();
+            completions = takePendingCompletions();
+        } finally {
+            asyncLock.unlock();
+        }
+        runCompletions(completions);
     }
 
     private void drainSparesToTickets() {
