@@ -450,7 +450,7 @@ class QueryBudgetedStorageObject implements StorageObject, ResumeBypassingStorag
 
     private void releasePermitOnce(RowGroupIo lease, boolean countGets, AtomicBoolean permitReleased) {
         if (permitReleased.compareAndSet(false, true)) {
-            budget.release(lease, countGets);
+            budget.releaseAsync(lease, countGets);
         }
     }
 

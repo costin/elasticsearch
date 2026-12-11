@@ -60,6 +60,7 @@ class ConcurrencyLimiter implements AdmissionGate {
     private final AtomicLong lastWarnLogTime = new AtomicLong(0);
     private final ReentrantLock asyncLock = new ReentrantLock();
     private final ArrayDeque<AsyncWaiter> asyncWaiters = new ArrayDeque<>();
+    private final ArrayDeque<SyncWaiter> syncWaiters = new ArrayDeque<>();
     private final ArrayList<Runnable> pendingCompletions = new ArrayList<>();
     private final AtomicInteger undelivered = new AtomicInteger();
     private boolean pauseGrantDelivery;
@@ -139,9 +140,10 @@ class ConcurrencyLimiter implements AdmissionGate {
     }
 
     /**
-     * {@link #release()} prefers queued tickets, so leftover sync {@code readBytes}
-     * is not FIFO with {@link #acquireAsync}. Spare permits sitting on the semaphore
-     * are drained to tickets first so sync cannot barge those.
+     * {@link #release()} prefers queued tickets unless a sync {@link #acquire()} waiter has waited
+     * at least half of {@link #acquireTimeoutMs} ({@link #syncWaiterDueLocked()}), preventing
+     * sustained async traffic from starving sync streams past their timeout. Spare permits sitting
+     * on the semaphore are drained to tickets first when no sync waiter is due.
      */
     void acquire() throws TimeoutException, InterruptedException {
         if (semaphore == null) {
@@ -156,6 +158,13 @@ class ConcurrencyLimiter implements AdmissionGate {
         }
         long startNanos = System.nanoTime();
         AdmissionTracker.Wait wait = tracker.waitStarted(name(), Thread.currentThread().getName());
+        SyncWaiter waiter = new SyncWaiter(startNanos);
+        asyncLock.lock();
+        try {
+            syncWaiters.addLast(waiter);
+        } finally {
+            asyncLock.unlock();
+        }
         boolean acquired;
         try {
             drainSparesToTickets();
@@ -163,6 +172,17 @@ class ConcurrencyLimiter implements AdmissionGate {
         } catch (InterruptedException e) {
             wait.finished();
             throw e;
+        } finally {
+            List<Runnable> completions;
+            asyncLock.lock();
+            try {
+                syncWaiters.remove(waiter);
+                grantSparesLocked();
+                completions = takePendingCompletions();
+            } finally {
+                asyncLock.unlock();
+            }
+            runCompletions(completions);
         }
         if (acquired == false) {
             wait.finished();
@@ -238,7 +258,7 @@ class ConcurrencyLimiter implements AdmissionGate {
         asyncLock.lock();
         try {
             failCancelledLocked();
-            AsyncWaiter head = asyncWaiters.peekFirst();
+            AsyncWaiter head = syncWaiterDueLocked() ? null : asyncWaiters.peekFirst();
             if (head != null) {
                 asyncWaiters.removeFirst();
                 head.completeGrant();
@@ -257,7 +277,9 @@ class ConcurrencyLimiter implements AdmissionGate {
      * inline on the releaser so delivery cannot queue behind synchronous {@link #acquire}
      * waiters on {@code esql_external_io}. {@code executor} is required by callers that start
      * a GET after the grant; it is not used to deliver the ticket. Fair FIFO among ticket
-     * waiters. Leftover sync {@link #acquire} can time out while tickets are queued.
+     * waiters. Leftover sync {@link #acquire} yields to tickets until it reaches half of
+     * {@link #acquireTimeoutMs}, after which {@link #release()} hands permits to the semaphore
+     * so sync streams cannot starve behind sustained async traffic.
      * <p>
      * When called from a grant continuation, an uncontended grant may complete after this
      * method returns ({@link InlineCompletionDrain} defers nested deliveries). Do not block
@@ -283,7 +305,7 @@ class ConcurrencyLimiter implements AdmissionGate {
         try {
             if (cancel.getAsBoolean()) {
                 failNow = cancelled();
-            } else if (asyncWaiters.isEmpty() && semaphore.tryAcquire()) {
+            } else if (syncWaiterDueLocked() == false && asyncWaiters.isEmpty() && semaphore.tryAcquire()) {
                 AsyncWaiter waiter = new AsyncWaiter(listener, cancel);
                 waiter.completeGrant();
                 completions = takePendingCompletions();
@@ -435,16 +457,29 @@ class ConcurrencyLimiter implements AdmissionGate {
     }
 
     /**
-     * Gives leftover semaphore permits to the FIFO ticket queue. Called after enqueue
-     * (waiters skip {@code tryAcquire} when the queue is already non-empty) and before
-     * leftover sync {@link #acquire} waits on the semaphore.
+     * Gives leftover semaphore permits to the FIFO ticket queue unless a sync waiter has aged
+     * past half of {@link #acquireTimeoutMs}. Called after enqueue (waiters skip
+     * {@code tryAcquire} when the queue is already non-empty), before leftover sync
+     * {@link #acquire} waits on the semaphore, and after a sync waiter leaves {@link #syncWaiters}.
      */
     private void grantSparesLocked() {
         failCancelledLocked();
-        while (asyncWaiters.isEmpty() == false && semaphore.tryAcquire()) {
+        while (syncWaiterDueLocked() == false && asyncWaiters.isEmpty() == false && semaphore.tryAcquire()) {
             asyncWaiters.removeFirst().completeGrant();
         }
     }
+
+    private boolean syncWaiterDueLocked() {
+        assert asyncLock.isHeldByCurrentThread();
+        SyncWaiter head = syncWaiters.peekFirst();
+        if (head == null) {
+            return false;
+        }
+        long halfMs = acquireTimeoutMs / 2;
+        return System.nanoTime() - head.startNanos >= TimeUnit.MILLISECONDS.toNanos(halfMs);
+    }
+
+    private record SyncWaiter(long startNanos) {}
 
     private void drainSparesToTickets() {
         List<Runnable> completions;

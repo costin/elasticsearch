@@ -17,20 +17,20 @@ import org.elasticsearch.xpack.esql.datasources.spi.QueryAdmission;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * Manages per-query concurrency budgets across active external-source operators for a storage
- * scheme. Each distinct query ({@link TaskId}) receives a fair share of the total concurrency
- * budget ({@code max(MIN_PERMITS_PER_QUERY, totalBudget / activeQueries)}), dynamically rebalanced
- * as queries register and deregister. When the total budget is 0 (concurrency limiting disabled),
- * all registrations return unlimited budgets.
+ * Manages concurrency budgets across active external-source operators for a storage scheme.
+ * Async acquires share a single per-query {@link QueryConcurrencyBudget.Core} per distinct
+ * {@link TaskId} ({@code max(MIN_PERMITS_PER_QUERY, totalBudget / activeQueries)}), while sync
+ * acquires use per-source {@code syncCore} pools ({@code max(MIN_PERMITS_PER_QUERY,
+ * totalBudget / activeSources)}) so sync I/O is never stricter than per-source admission at the
+ * budget layer. When the total budget is 0 (concurrency limiting disabled), all registrations
+ * return unlimited budgets.
  *
- * <p>All external-source operators belonging to the same set {@code queryId} on a scheme share a
- * single {@link QueryConcurrencyBudget.Core} pool via per-source {@link QueryConcurrencyBudget}
- * handles; closing a handle cancels only that source's leases/waiters and deregisters the query
- * only when its last source handle closes. Unset or {@code null} {@code queryId} registrations
- * receive unique synthetic keys so each behaves as an isolated single-source query.
+ * <p>Unset or {@code null} {@code queryId} registrations receive unique synthetic keys so each
+ * behaves as an isolated single-source query.
  */
 class ConcurrencyBudgetAllocator implements AdmissionGate {
 
@@ -43,6 +43,7 @@ class ConcurrencyBudgetAllocator implements AdmissionGate {
     private final AdmissionTracker tracker;
     private final String scheme;
     private final ConcurrentHashMap<Object, QueryEntry> activeQueries = new ConcurrentHashMap<>();
+    private final Set<QueryConcurrencyBudget> activeHandles = ConcurrentHashMap.newKeySet();
     private final Object rebalanceLock = new Object();
 
     private static final class QueryEntry {
@@ -99,9 +100,16 @@ class ConcurrencyBudgetAllocator implements AdmissionGate {
             existing.refCount++;
             return existing;
         });
-        QueryConcurrencyBudget budget = new QueryConcurrencyBudget(entry.core, key);
+        QueryConcurrencyBudget.Core syncCore = new QueryConcurrencyBudget.Core(
+            computePerQuery(Math.max(1, activeHandles.size() + 1)),
+            acquireTimeoutMs,
+            this,
+            tracker,
+            queryId
+        );
+        QueryConcurrencyBudget budget = new QueryConcurrencyBudget(entry.core, syncCore, key);
+        registerHandleAndRebalance(budget, added[0]);
         if (added[0]) {
-            rebalance();
             int count = activeQueries.size();
             logger.debug(
                 "Registered query budget [{}], active queries [{}], per-query permits [{}]",
@@ -115,9 +123,10 @@ class ConcurrencyBudgetAllocator implements AdmissionGate {
 
     /**
      * Decrements the ref-count for {@code key} when {@code entry.core == core}, closing the shared
-     * core and rebalancing remaining active queries once its last source handle closes.
+     * core once its last source handle closes and rebalancing active sync handles (and active
+     * queries when the query closes).
      */
-    void deregister(Object key, QueryConcurrencyBudget.Core core) {
+    void deregister(Object key, QueryConcurrencyBudget.Core core, QueryConcurrencyBudget handle) {
         assert key != null;
         boolean[] removed = new boolean[1];
         // Lambda stays pure (no closeAll/rebalance/completion side effects inside CHM bin lock).
@@ -136,7 +145,7 @@ class ConcurrencyBudgetAllocator implements AdmissionGate {
             try {
                 core.closeAll();
             } finally {
-                rebalance();
+                deregisterHandleAndRebalance(handle, true);
             }
             int count = activeQueries.size();
             logger.debug(
@@ -145,36 +154,70 @@ class ConcurrencyBudgetAllocator implements AdmissionGate {
                 count,
                 computePerQuery(count)
             );
+        } else {
+            deregisterHandleAndRebalance(handle, false);
         }
     }
 
-    /**
-     * Rebalances permits across all active query budgets under {@link #rebalanceLock} (strict lock
-     * order {@code rebalanceLock -> core.lock}). Collected grant completions are delivered after
-     * exiting {@link #rebalanceLock} so inline listeners cannot observe or hold the monitor.
-     */
-    private void rebalance() {
-        List<Runnable> completions = List.of();
+    private void registerHandleAndRebalance(QueryConcurrencyBudget handle, boolean rebalanceAsync) {
+        List<Runnable> completions;
         synchronized (rebalanceLock) {
-            int count = activeQueries.size();
-            if (count == 0) {
-                return;
+            activeHandles.add(handle);
+            completions = rebalanceLocked(rebalanceAsync);
+        }
+        QueryConcurrencyBudget.Core.runCompletions(completions);
+    }
+
+    private void deregisterHandleAndRebalance(QueryConcurrencyBudget handle, boolean rebalanceAsync) {
+        List<Runnable> completions;
+        synchronized (rebalanceLock) {
+            activeHandles.remove(handle);
+            completions = rebalanceLocked(rebalanceAsync);
+        }
+        QueryConcurrencyBudget.Core.runCompletions(completions);
+    }
+
+    /**
+     * Rebalances sync handles across {@link #activeHandles} and, when {@code rebalanceAsync} is
+     * {@code true}, async query cores across {@link #activeQueries} under {@link #rebalanceLock}
+     * (strict lock order {@code rebalanceLock -> core.lock} / {@code rebalanceLock -> syncCore.lock}).
+     * Collected async grant completions are returned so the caller drains them outside the lock.
+     */
+    private List<Runnable> rebalanceLocked(boolean rebalanceAsync) {
+        assert Thread.holdsLock(rebalanceLock);
+        int handleCount = activeHandles.size();
+        if (handleCount > 0) {
+            int perSource = computePerQuery(handleCount);
+            for (QueryConcurrencyBudget handle : activeHandles) {
+                QueryConcurrencyBudget.Core syncCore = handle.syncCore();
+                if (syncCore.isClosed() == false) {
+                    List<Runnable> syncCompletions = syncCore.updateMaxPermits(perSource);
+                    assert syncCompletions.isEmpty() : "syncCore must not have async completions";
+                }
             }
-            int perQuery = computePerQuery(count);
-            for (QueryEntry entry : activeQueries.values()) {
-                if (entry.core.isClosed() == false) {
-                    List<Runnable> coreCompletions = entry.core.updateMaxPermits(perQuery);
-                    if (coreCompletions.isEmpty() == false) {
-                        if (completions.isEmpty()) {
-                            completions = new ArrayList<>(coreCompletions);
-                        } else {
-                            completions.addAll(coreCompletions);
-                        }
+        }
+        if (rebalanceAsync == false) {
+            return List.of();
+        }
+        int queryCount = activeQueries.size();
+        if (queryCount == 0) {
+            return List.of();
+        }
+        List<Runnable> completions = List.of();
+        int perQuery = computePerQuery(queryCount);
+        for (QueryEntry entry : activeQueries.values()) {
+            if (entry.core.isClosed() == false) {
+                List<Runnable> coreCompletions = entry.core.updateMaxPermits(perQuery);
+                if (coreCompletions.isEmpty() == false) {
+                    if (completions.isEmpty()) {
+                        completions = new ArrayList<>(coreCompletions);
+                    } else {
+                        completions.addAll(coreCompletions);
                     }
                 }
             }
         }
-        QueryConcurrencyBudget.Core.runCompletions(completions);
+        return completions;
     }
 
     private int computePerQuery(int activeCount) {
@@ -202,6 +245,9 @@ class ConcurrencyBudgetAllocator implements AdmissionGate {
         int held = 0;
         for (QueryEntry entry : activeQueries.values()) {
             held += entry.core.holders();
+        }
+        for (QueryConcurrencyBudget handle : activeHandles) {
+            held += handle.syncHolders();
         }
         return held;
     }
