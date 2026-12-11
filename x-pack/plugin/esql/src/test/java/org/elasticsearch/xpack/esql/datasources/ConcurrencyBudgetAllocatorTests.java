@@ -968,12 +968,12 @@ public class ConcurrencyBudgetAllocatorTests extends ESTestCase {
     }
 
     /**
-     * Regression for the 12-slot mixed-query starvation scenario: P holds 5 async GETs
-     * (within P's 6-slot async share) while Q2's streams X, Y, Z hold 7 sync slots. A 6th
-     * async GET on P queues in ConcurrencyLimiter alongside Z's 2nd stream. While Z is
-     * unaged, P's queued async ticket gets released permits; once Z ages past half of
-     * acquireTimeoutMs, barging is blocked and the next async completion grants Z directly
-     * even as P continuously refills asyncWaiters.
+     * Stage 5 limiter-policy test for the 12-slot mixed-query scenario: P holds 5 async GETs
+     * (admitted by Stage 5's 6-slot per-query async share vs main's 3-slot per-source cap)
+     * while Q2's streams X, Y, Z hold 7 sync slots. A 6th async GET on P queues in
+     * ConcurrencyLimiter alongside Z's 2nd stream. While Z is unaged, P's queued async ticket
+     * gets released permits; once Z ages past half of acquireTimeoutMs, barging is blocked and
+     * the next async completion grants Z directly even as P continuously refills asyncWaiters.
      */
     public void testAsyncShareDoesNotStarveSyncStreamOnLimiter() throws Exception {
         int totalSlots = 12;
@@ -1097,6 +1097,80 @@ public class ConcurrencyBudgetAllocatorTests extends ESTestCase {
                 syncOpener.interrupt();
                 syncOpener.join(5_000);
             }
+            for (InputStream stream : openStreams) {
+                stream.close();
+            }
+            gatedP.completeAllHeldAsync();
+            budgetP.close();
+            budgetX.close();
+            budgetY.close();
+            budgetZ.close();
+        }
+        assertEquals(0, allocator.activeQueryCount());
+        assertEquals(0, allocator.holders());
+        assertEquals(0, limiter.holders());
+        assertEquals(totalSlots, limiter.availablePermits());
+    }
+
+    /**
+     * Upstream-main control on the same 12-slot physical fixture: when P starts only the 3 async
+     * GETs main's 4-source split admits alongside 7 sync streams (3 X, 3 Y, 1 Z), 2 physical
+     * node slots remain free and Z's 2nd stream opens immediately before any GET completes.
+     */
+    public void testTwelveSlotMixedControlThreeAsyncGetsLeaveSyncHeadroom() throws Exception {
+        int totalSlots = 12;
+        long timeoutMs = 30_000L;
+        ConcurrencyLimiter limiter = new ConcurrencyLimiter(
+            "s3",
+            new ExternalSourceSettings.BlobStoreConcurrency(totalSlots, false),
+            timeoutMs
+        );
+        ConcurrencyBudgetAllocator allocator = new ConcurrencyBudgetAllocator(totalSlots, timeoutMs);
+
+        QueryConcurrencyBudget budgetP = allocator.register(new TaskId("coord", 1));
+        TaskId q2 = new TaskId("coord", 2);
+        QueryConcurrencyBudget budgetX = allocator.register(q2);
+        QueryConcurrencyBudget budgetY = allocator.register(q2);
+        QueryConcurrencyBudget budgetZ = allocator.register(q2);
+
+        CountDownLatch threeStarted = new CountDownLatch(3);
+        GatedStorageObject gatedP = new GatedStorageObject(true, threeStarted, new CountDownLatch(1));
+        StorageObject raw = new ByteArrayStorageObject(
+            StoragePath.of("s3://bucket/part.parquet"),
+            gatedP.payload,
+            0,
+            gatedP.payload.length
+        );
+        StorageObject objP = new QueryBudgetedStorageObject(new ConcurrencyLimitedStorageObject(gatedP, limiter), budgetP);
+        StorageObject objX = new QueryBudgetedStorageObject(new ConcurrencyLimitedStorageObject(raw, limiter), budgetX);
+        StorageObject objY = new QueryBudgetedStorageObject(new ConcurrencyLimitedStorageObject(raw, limiter), budgetY);
+        StorageObject objZ = new QueryBudgetedStorageObject(new ConcurrencyLimitedStorageObject(raw, limiter), budgetZ);
+
+        List<InputStream> openStreams = new ArrayList<>();
+        try {
+            for (int i = 0; i < 3; i++) {
+                openStreams.add(objX.newStream());
+                openStreams.add(objY.newStream());
+            }
+            openStreams.add(objZ.newStream());
+            for (int i = 0; i < 3; i++) {
+                objP.startReadBytesAsync(
+                    0,
+                    4,
+                    len -> new DirectReadBuffer(ByteBuffer.allocate(len), () -> {}),
+                    Runnable::run,
+                    ActionListener.wrap(DirectReadBuffer::close, e -> {
+                        throw new AssertionError(e);
+                    })
+                );
+            }
+            assertTrue(threeStarted.await(5, TimeUnit.SECONDS));
+            assertEquals(2, limiter.availablePermits());
+
+            // Z's 2nd stream opens immediately without waiting for any held GET to complete.
+            openStreams.add(objZ.newStream());
+            assertEquals(1, limiter.availablePermits());
+        } finally {
             for (InputStream stream : openStreams) {
                 stream.close();
             }
@@ -1485,6 +1559,115 @@ public class ConcurrencyBudgetAllocatorTests extends ESTestCase {
         assertEquals(0, allocator.activeQueryCount());
     }
 
+    public void testSyncGrantRefundsWhenFinishedAfterCommitRace() throws Exception {
+        AtomicInteger waitCount = new AtomicInteger();
+        AdmissionTracker countingTracker = new AdmissionTracker() {
+            @Override
+            public Wait waitStarted(String gate, String waiter) {
+                waitCount.incrementAndGet();
+                return NOOP_WAIT;
+            }
+        };
+        ConcurrencyBudgetAllocator allocator = new ConcurrencyBudgetAllocator(2, 60_000L, countingTracker);
+        QueryConcurrencyBudget b1 = allocator.register(new TaskId("coord", 1));
+        assertEquals(2, b1.syncMaxPermits());
+        RowGroupIo lease0 = new RowGroupIo();
+        RowGroupIo lease1 = new RowGroupIo();
+        RowGroupIo lease2 = new RowGroupIo();
+        b1.bind(lease0);
+        b1.bind(lease1);
+        b1.bind(lease2);
+
+        b1.acquire(lease0, true);
+        b1.acquire(lease0, true);
+        GatedStorageObject gatedDelegate = new GatedStorageObject(false, null, null);
+        QueryBudgetedStorageObject budgeted = new QueryBudgetedStorageObject(gatedDelegate, b1);
+
+        AtomicReference<Throwable> waiter1Failure = new AtomicReference<>();
+        Thread waiter1 = new Thread(() -> {
+            try (StorageIoAffinity.Scope ignored = StorageIoAffinity.open(lease1, true)) {
+                budgeted.readBytes(0, ByteBuffer.allocate(4));
+                fail("expected waiter1 to fail when lease1 finished after commit");
+            } catch (Throwable t) {
+                waiter1Failure.set(t);
+            }
+        }, "post-commit-waiter1");
+
+        CountDownLatch waiter2Acquired = new CountDownLatch(1);
+        AtomicReference<Throwable> waiter2Failure = new AtomicReference<>();
+        Thread waiter2 = new Thread(() -> {
+            try {
+                b1.acquire(lease2, true);
+                waiter2Acquired.countDown();
+            } catch (Throwable t) {
+                waiter2Failure.set(t);
+            }
+        }, "post-commit-waiter2");
+
+        Thread terminator = new Thread(lease1::finish, "post-commit-finish");
+        try {
+            waiter1.start();
+            assertBusy(() -> assertEquals(1, waitCount.get()));
+            b1.syncInFlight();
+            assertBusy(() -> assertEquals(Thread.State.TIMED_WAITING, waiter1.getState()));
+
+            waiter2.start();
+            assertBusy(() -> assertEquals(2, waitCount.get()));
+            b1.syncInFlight();
+            assertBusy(() -> assertEquals(Thread.State.TIMED_WAITING, waiter2.getState()));
+
+            // Commit waiter1's sync grant first, then finish lease1 before waiter1 accepts it.
+            b1.syncCore().afterSyncGrantCommitForTest = () -> {
+                b1.syncCore().afterSyncGrantCommitForTest = null;
+                terminator.start();
+                try {
+                    assertBusy(() -> assertTrue(lease1.isFinished()));
+                } catch (Exception e) {
+                    throw new AssertionError(e);
+                }
+            };
+
+            b1.release(lease0, true);
+            terminator.join(5_000);
+            waiter1.join(5_000);
+            waiter2.join(5_000);
+
+            assertFalse(waiter1.isAlive());
+            assertFalse(waiter2.isAlive());
+            assertThat(waiter1Failure.get(), instanceOf(EsRejectedExecutionException.class));
+            assertThat(waiter1Failure.get().getMessage(), containsString("finished"));
+            assertEquals("rejected waiter must not reach delegate", 0, gatedDelegate.readBytesCalls.get());
+            assertNull(waiter2Failure.get());
+            assertTrue("single refunded permit must grant waiter2", waiter2Acquired.await(5, TimeUnit.SECONDS));
+            assertEquals(2, b1.syncInFlight());
+            assertEquals(2, allocator.holders());
+
+            b1.release(lease0, true);
+            b1.release(lease2, true);
+            assertEquals(0, b1.syncInFlight());
+            assertEquals(0, allocator.holders());
+        } finally {
+            b1.syncCore().afterSyncGrantCommitForTest = null;
+            if (waiter1.isAlive()) {
+                waiter1.interrupt();
+                waiter1.join(5_000);
+            }
+            if (waiter2.isAlive()) {
+                waiter2.interrupt();
+                waiter2.join(5_000);
+            }
+            if (terminator.isAlive()) {
+                terminator.interrupt();
+                terminator.join(5_000);
+            }
+            while (b1.syncInFlight() > 0) {
+                b1.release(null, false);
+            }
+            b1.close();
+        }
+        assertEquals(0, allocator.activeQueryCount());
+    }
+
     private static AdmissionTracker trackerOnWait(CountDownLatch syncWaitStarted) {
         return new AdmissionTracker() {
             @Override
@@ -1511,12 +1694,21 @@ public class ConcurrencyBudgetAllocatorTests extends ESTestCase {
                 failure.set(t);
             }
         }, "parked-sync-waiter");
-        worker.start();
-        assertTrue(syncWaitStarted.await(5, TimeUnit.SECONDS));
-        // Acquire and release syncCore.lock to prove worker has entered condition.awaitNanos.
-        budget.syncInFlight();
-        assertBusy(() -> assertEquals(Thread.State.TIMED_WAITING, worker.getState()));
-        return worker;
+        boolean handoff = false;
+        try {
+            worker.start();
+            assertTrue(syncWaitStarted.await(5, TimeUnit.SECONDS));
+            // Acquire and release syncCore.lock to prove worker has entered condition.awaitNanos.
+            budget.syncInFlight();
+            assertBusy(() -> assertEquals(Thread.State.TIMED_WAITING, worker.getState()));
+            handoff = true;
+            return worker;
+        } finally {
+            if (handoff == false) {
+                worker.interrupt();
+                worker.join(5_000);
+            }
+        }
     }
 
     private static void acquireAsyncNow(QueryConcurrencyBudget budget) throws Exception {

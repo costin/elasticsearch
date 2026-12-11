@@ -339,6 +339,7 @@ class QueryConcurrencyBudget implements Closeable {
         private RowGroupIo favoured;
         private RowGroupIo pinnedLease;
         volatile Runnable beforeSyncGrantCommitForTest;
+        volatile Runnable afterSyncGrantCommitForTest;
 
         Core(
             int maxPermits,
@@ -906,6 +907,10 @@ class QueryConcurrencyBudget implements Closeable {
                 waiter.completeGrant();
             } else {
                 waiter.condition.signal();
+                Runnable hook = afterSyncGrantCommitForTest;
+                if (hook != null) {
+                    hook.run();
+                }
             }
         }
 

@@ -144,10 +144,12 @@ class ConcurrencyLimiter implements AdmissionGate {
     }
 
     /**
-     * Acquires a synchronous permit, yielding to async tickets until the oldest sync waiter has
-     * waited at least half of {@link #acquireTimeoutMs} and then alternating 1-for-1 between aged
-     * sync waiters and queued async tickets. Permits granted right as a waiter times out or is
-     * interrupted are refunded in {@code finally}.
+     * Acquires a synchronous permit, yielding to async tickets until the oldest live sync waiter
+     * has waited at least half of {@link #acquireTimeoutMs} and then alternating 1-for-1 between
+     * aged sync waiters and queued async tickets. Acquires the lock interruptibly so a pre-existing
+     * interrupt aborts before taking an idle slot. Initial dispatch completions are drained outside
+     * the lock before parking, and permits granted right as a waiter times out or is interrupted
+     * are refunded in {@code finally}.
      */
     void acquire() throws TimeoutException, InterruptedException {
         if (maxPermits <= 0) {
@@ -155,54 +157,65 @@ class ConcurrencyLimiter implements AdmissionGate {
         }
         long startNanos = System.nanoTime();
         long deadlineNanos = startNanos + TimeUnit.MILLISECONDS.toNanos(acquireTimeoutMs);
-        SyncWaiter waiter = null;
-        AdmissionTracker.Wait tracked = null;
-        boolean acquired = false;
         List<Runnable> completions = List.of();
-        asyncLock.lock();
         try {
-            dispatchLocked();
-            if (syncWaiters.isEmpty() && asyncWaiters.isEmpty() && inFlight < maxPermits) {
-                inFlight++;
-                return;
-            }
-            if (InlineCompletionDrain.draining()) {
-                throw new TimeoutException("sync acquire from a grant continuation; wait on the ticket instead");
-            }
-            waiter = new SyncWaiter(startNanos, deadlineNanos, asyncLock.newCondition());
-            syncWaiters.addLast(waiter);
-            tracked = tracker.waitStarted(name(), Thread.currentThread().getName());
             while (true) {
-                if (Thread.interrupted()) {
-                    throw new InterruptedException();
-                }
-                long waitNanos = waiter.deadlineNanos - System.nanoTime();
-                if (waitNanos <= 0) {
-                    throw new TimeoutException(timeoutMessage());
-                }
-                if (waiter.granted) {
-                    break;
-                }
-                waiter.condition.awaitNanos(waitNanos);
-            }
-            acquired = true;
-            tracked.granted();
-        } finally {
-            if (waiter != null) {
-                syncWaiters.remove(waiter);
-                if (acquired == false) {
-                    if (waiter.granted) {
-                        assert inFlight > 0 : "inFlight=" + inFlight;
-                        if (inFlight > 0) {
-                            inFlight--;
-                        }
-                        dispatchLocked();
-                        completions = takePendingCompletions();
+                List<Runnable> batch = List.of();
+                asyncLock.lockInterruptibly();
+                try {
+                    dispatchLocked();
+                    batch = takePendingCompletions();
+                    if (syncWaiters.isEmpty() && asyncWaiters.isEmpty() && inFlight < maxPermits) {
+                        inFlight++;
+                        completions = batch;
+                        break;
                     }
-                    tracked.finished();
+                    if (batch.isEmpty()) {
+                        if (InlineCompletionDrain.draining()) {
+                            throw new TimeoutException("sync acquire from a grant continuation; wait on the ticket instead");
+                        }
+                        AdmissionTracker.Wait tracked = tracker.waitStarted(name(), Thread.currentThread().getName());
+                        SyncWaiter waiter = new SyncWaiter(startNanos, deadlineNanos, asyncLock.newCondition());
+                        syncWaiters.addLast(waiter);
+                        boolean acquired = false;
+                        try {
+                            while (true) {
+                                if (Thread.interrupted()) {
+                                    throw new InterruptedException();
+                                }
+                                long waitNanos = waiter.deadlineNanos - System.nanoTime();
+                                if (waitNanos <= 0 || waiter.expired) {
+                                    throw new TimeoutException(timeoutMessage());
+                                }
+                                if (waiter.granted) {
+                                    break;
+                                }
+                                waiter.condition.awaitNanos(waitNanos);
+                            }
+                            tracked.granted();
+                            acquired = true;
+                            break;
+                        } finally {
+                            syncWaiters.remove(waiter);
+                            if (acquired == false) {
+                                if (waiter.granted) {
+                                    assert inFlight > 0 : "inFlight=" + inFlight;
+                                    if (inFlight > 0) {
+                                        inFlight--;
+                                    }
+                                    dispatchLocked();
+                                    completions = takePendingCompletions();
+                                }
+                                tracked.finished();
+                            }
+                        }
+                    }
+                } finally {
+                    asyncLock.unlock();
                 }
+                runCompletions(batch);
             }
-            asyncLock.unlock();
+        } finally {
             runCompletions(completions);
         }
         long waitMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
@@ -514,16 +527,35 @@ class ConcurrencyLimiter implements AdmissionGate {
         Iterator<AsyncWaiter> it = asyncWaiters.iterator();
         while (it.hasNext()) {
             AsyncWaiter waiter = it.next();
-            if (waiter.cancel.getAsBoolean()) {
-                it.remove();
-                waiter.fail(cancelled());
+            boolean isCancelled;
+            Exception cancelError = null;
+            try {
+                isCancelled = waiter.cancel.getAsBoolean();
+            } catch (Exception e) {
+                isCancelled = true;
+                cancelError = e;
             }
+            if (isCancelled) {
+                it.remove();
+                waiter.fail(cancelError != null ? cancelError : cancelled());
+            }
+        }
+    }
+
+    private void pruneExpiredSyncWaitersLocked(long nowNanos) {
+        assert asyncLock.isHeldByCurrentThread();
+        SyncWaiter head = syncWaiters.peekFirst();
+        while (head != null && head.deadlineNanos - nowNanos <= 0) {
+            syncWaiters.removeFirst();
+            head.expired = true;
+            head.condition.signal();
+            head = syncWaiters.peekFirst();
         }
     }
 
     /**
      * Transfers available permits to queued waiters while {@code inFlight < maxPermits}.
-     * Unaged sync waiters yield to async tickets; once the head sync waiter reaches half of
+     * Unaged sync waiters yield to async tickets; once the head live sync waiter reaches half of
      * {@link #acquireTimeoutMs} and async tickets are also queued, grants alternate 1-for-1.
      */
     private void dispatchLocked() {
@@ -531,6 +563,7 @@ class ConcurrencyLimiter implements AdmissionGate {
         failCancelledLocked();
         long nowNanos = System.nanoTime();
         while (inFlight < maxPermits) {
+            pruneExpiredSyncWaitersLocked(nowNanos);
             SyncWaiter syncHead = syncWaiters.peekFirst();
             AsyncWaiter asyncHead = asyncWaiters.peekFirst();
             if (syncHead == null && asyncHead == null) {
@@ -571,8 +604,10 @@ class ConcurrencyLimiter implements AdmissionGate {
 
     private boolean hasDueSyncWaiterLocked() {
         assert asyncLock.isHeldByCurrentThread();
+        long nowNanos = System.nanoTime();
+        pruneExpiredSyncWaitersLocked(nowNanos);
         SyncWaiter head = syncWaiters.peekFirst();
-        return head != null && head.isDue(System.nanoTime(), acquireTimeoutMs);
+        return head != null && head.isDue(nowNanos, acquireTimeoutMs);
     }
 
     private static final class SyncWaiter {
@@ -580,6 +615,7 @@ class ConcurrencyLimiter implements AdmissionGate {
         private long deadlineNanos;
         private final java.util.concurrent.locks.Condition condition;
         private boolean granted;
+        private boolean expired;
 
         private SyncWaiter(long startNanos, long deadlineNanos, java.util.concurrent.locks.Condition condition) {
             this.startNanos = startNanos;
@@ -627,10 +663,18 @@ class ConcurrencyLimiter implements AdmissionGate {
             }
             int left = undelivered.decrementAndGet();
             assert left >= 0 : "undelivered=" + left;
-            if (cancel.getAsBoolean()) {
+            boolean isCancelled;
+            Exception cancelError = null;
+            try {
+                isCancelled = cancel.getAsBoolean();
+            } catch (Exception e) {
+                isCancelled = true;
+                cancelError = e;
+            }
+            if (isCancelled) {
                 tracked.finished();
                 release();
-                listener.onFailure(cancelled());
+                listener.onFailure(cancelError != null ? cancelError : cancelled());
                 return;
             }
             tracked.granted();
