@@ -395,9 +395,6 @@ final class CsvLogicalRecordReader {
         int recordBytes = 0;
 
         while (true) {
-            if (rLen + 2 > rBuf.length) {
-                rBuf = growRecordBuffer(rBuf);
-            }
             int ch;
             if (pos < limit) {
                 ch = buf[pos++];
@@ -417,7 +414,7 @@ final class CsvLogicalRecordReader {
                 }
                 return rLen != 0;
             }
-            if (inQuotes) {
+            if (inQuotes && failOnLineSpan && (ch == '\n' || ch == '\r')) {
                 failIfLineBreak(ch);
             }
             int nextBytes = recordBytes + encodedWidth(ch);
@@ -429,6 +426,9 @@ final class CsvLogicalRecordReader {
 
             if (inQuotes) {
                 if (escapeAware && ch == escapeChar) {
+                    if (rLen == rBuf.length) {
+                        rBuf = growRecordBuffer(rBuf);
+                    }
                     rBuf[rLen++] = (char) ch;
                     int next;
                     if (pos < limit) {
@@ -439,13 +439,18 @@ final class CsvLogicalRecordReader {
                         limit = this.inLimit;
                     }
                     if (next != -1) {
-                        failIfLineBreak(next);
+                        if (failOnLineSpan && (next == '\n' || next == '\r')) {
+                            failIfLineBreak(next);
+                        }
                         int nextPlus = recordBytes + encodedWidth(next);
                         if (nextPlus > maxRecordBytes) {
                             writeBack(pos, rBuf, rLen);
                             throw overCap(nextPlus, next, true, NO_BRACKETS, fieldHasNonWhitespace, true);
                         }
                         recordBytes = nextPlus;
+                        if (rLen == rBuf.length) {
+                            rBuf = growRecordBuffer(rBuf);
+                        }
                         rBuf[rLen++] = (char) next;
                     }
                     continue;
@@ -480,19 +485,34 @@ final class CsvLogicalRecordReader {
                             throw overCap(nextPlus, next, true, NO_BRACKETS, fieldHasNonWhitespace, true);
                         }
                         recordBytes = nextPlus;
+                        if (rLen == rBuf.length) {
+                            rBuf = growRecordBuffer(rBuf);
+                        }
                         rBuf[rLen++] = (char) ch;
+                        if (rLen == rBuf.length) {
+                            rBuf = growRecordBuffer(rBuf);
+                        }
                         rBuf[rLen++] = (char) next;
                     } else {
                         inQuotes = false;
+                        if (rLen == rBuf.length) {
+                            rBuf = growRecordBuffer(rBuf);
+                        }
                         rBuf[rLen++] = (char) ch;
                     }
                     continue;
+                }
+                if (rLen == rBuf.length) {
+                    rBuf = growRecordBuffer(rBuf);
                 }
                 rBuf[rLen++] = (char) ch;
                 continue;
             }
 
             if (escapeAware && ch == escapeChar) {
+                if (rLen == rBuf.length) {
+                    rBuf = growRecordBuffer(rBuf);
+                }
                 rBuf[rLen++] = (char) ch;
                 int next;
                 if (pos < limit) {
@@ -503,13 +523,18 @@ final class CsvLogicalRecordReader {
                     limit = this.inLimit;
                 }
                 if (next != -1) {
-                    failIfLineBreak(next);
+                    if (failOnLineSpan && (next == '\n' || next == '\r')) {
+                        failIfLineBreak(next);
+                    }
                     int nextPlus = recordBytes + encodedWidth(next);
                     if (nextPlus > maxRecordBytes) {
                         writeBack(pos, rBuf, rLen);
                         throw overCap(nextPlus, next, false, NO_BRACKETS, true, true);
                     }
                     recordBytes = nextPlus;
+                    if (rLen == rBuf.length) {
+                        rBuf = growRecordBuffer(rBuf);
+                    }
                     rBuf[rLen++] = (char) next;
                 }
                 fieldHasNonWhitespace = true;
@@ -552,17 +577,26 @@ final class CsvLogicalRecordReader {
                 return true;
             }
             if (ch == delimiter) {
+                if (rLen == rBuf.length) {
+                    rBuf = growRecordBuffer(rBuf);
+                }
                 rBuf[rLen++] = (char) ch;
                 fieldHasNonWhitespace = false;
                 continue;
             }
             if (quoteAware && ch == quoteChar && fieldHasNonWhitespace == false) {
                 inQuotes = true;
+                if (rLen == rBuf.length) {
+                    rBuf = growRecordBuffer(rBuf);
+                }
                 rBuf[rLen++] = (char) ch;
                 continue;
             }
             if (CsvFormatReader.isAsciiCsvFieldLeadingWhitespace(ch) == false) {
                 fieldHasNonWhitespace = true;
+            }
+            if (rLen == rBuf.length) {
+                rBuf = growRecordBuffer(rBuf);
             }
             rBuf[rLen++] = (char) ch;
         }
