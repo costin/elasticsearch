@@ -164,6 +164,17 @@ public class Mapper {
                 return new FragmentExec(timeSeries);
             }
 
+            // SIZING-ONLY, NEVER MERGE: plan STATS over an external source as one SINGLE aggregation on the coordinator,
+            // so producers ship raw rows instead of partial states (agg-cpu sizing Run 2, producer-bypass ceiling).
+            if (mappedChild instanceof FragmentExec fragment
+                && fragment.fragment().anyMatch(p -> p instanceof ExternalRelation)
+                && aggregate.groupings()
+                    .stream()
+                    .noneMatch(group -> group.anyMatch(expr -> expr instanceof GroupingFunction.NonEvaluatableGroupingFunction))) {
+                mappedChild = addExchangeForFragment(aggregate.child(), mappedChild);
+                return MapperUtils.aggExec(aggregate, mappedChild, AggregatorMode.SINGLE, intermediate);
+            }
+
             // create both sides of the aggregate (for parallelism purposes), if no fragment is present
             // TODO: might be easier long term to end up with just one node and split if necessary instead of doing that always at this
             // stage
